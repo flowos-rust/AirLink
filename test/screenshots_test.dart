@@ -11,14 +11,29 @@ void main() {
     final output = Platform.environment['AIRLINK_SCREENSHOT_DIR'];
     if (output == null) return;
     await tester.runAsync(() async {
-      final font = File(r'C:\Windows\Fonts\segoeui.ttf');
-      if (await font.exists()) {
-        final loader = FontLoader('Roboto')
-          ..addFont(
-            Future.value(ByteData.sublistView(await font.readAsBytes())),
-          );
-        await loader.load();
+      await Directory(output).create(recursive: true);
+      // ';'-separated font files, so CI can supply Latin and Arabic faces
+      // (for example Noto Sans and Noto Sans Arabic); a Windows checkout
+      // keeps its previous Segoe UI default. Without a real font Flutter
+      // tests render placeholder boxes, so never publish such an export.
+      final configured = Platform.environment['AIRLINK_SCREENSHOT_FONTS'];
+      final paths = configured == null || configured.isEmpty
+          ? [r'C:\Windows\Fonts\segoeui.ttf']
+          : configured.split(';').where((path) => path.isNotEmpty).toList();
+      final loader = FontLoader('Roboto');
+      var loaded = 0;
+      for (final path in paths) {
+        final font = File(path);
+        if (!await font.exists()) continue;
+        loader.addFont(
+          Future.value(ByteData.sublistView(await font.readAsBytes())),
+        );
+        loaded++;
       }
+      if (configured != null && configured.isNotEmpty && loaded == 0) {
+        throw StateError('No AIRLINK_SCREENSHOT_FONTS file exists');
+      }
+      if (loaded > 0) await loader.load();
       // Do not load an icon font. AirLink icons must render from SVG alone.
     });
     tester.view.devicePixelRatio = 1;
@@ -32,9 +47,16 @@ void main() {
       await tester.runAsync(() async {
         final image = await boundary.toImage(pixelRatio: 1);
         final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        await File(
-          '$output/$name.png',
-        ).writeAsBytes(bytes!.buffer.asUint8List());
+        final png = bytes!.buffer.asUint8List();
+        // Fail rather than hand the project page an empty/truncated image.
+        if (png.length < 8 ||
+            png[0] != 0x89 ||
+            png[1] != 0x50 ||
+            png[2] != 0x4E ||
+            png[3] != 0x47) {
+          throw StateError('$name did not render as a PNG');
+        }
+        await File('$output/$name.png').writeAsBytes(png, flush: true);
         image.dispose();
       });
     }

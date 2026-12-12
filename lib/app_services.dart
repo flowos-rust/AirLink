@@ -75,38 +75,28 @@ class AppServices extends ChangeNotifier {
       'pairing_completed',
       'media_selected',
     };
-    const keys = {
-      'screen_name',
-      'direction',
-      'file_count',
-      'byte_bucket',
-      'language',
-      'source',
-    };
-    const values = {
-      'home',
-      'send',
-      'receive',
-      'activity',
-      'settings',
-      'upload',
-      'download',
-      'en',
-      'ar',
-      'photos',
-      'videos',
-      'music',
-      'files',
-      'small',
-      'medium',
-      'large',
+    // Values are allowlisted per key, not merely per event: a valid value
+    // for one field (or an integer smuggled into a string field) is dropped
+    // from every other field. file_count is the only numeric field and is
+    // bounded, so it cannot carry an address or other encoded identifier.
+    const stringValues = <String, Set<String>>{
+      'screen_name': {'home', 'send', 'receive', 'activity', 'settings'},
+      'direction': {'upload', 'download'},
+      'byte_bucket': {'small', 'medium', 'large'},
+      'language': {'en', 'ar'},
+      'source': {'photos', 'videos', 'music', 'files'},
     };
     if (!events.contains(name)) return;
     final safe = <String, Object>{};
     for (final entry in parameters.entries) {
-      if (keys.contains(entry.key) &&
-          (entry.value is int || values.contains(entry.value))) {
-        safe[entry.key] = entry.value;
+      final value = entry.value;
+      if (entry.key == 'file_count') {
+        if (value is int && value >= 0 && value <= 100000) {
+          safe[entry.key] = value;
+        }
+      } else if (value is String &&
+          (stringValues[entry.key]?.contains(value) ?? false)) {
+        safe[entry.key] = value;
       }
     }
     try {
@@ -121,17 +111,33 @@ class AppServices extends ChangeNotifier {
 
   Future<void> recordError(Object error, StackTrace stack) async {
     if (!supported || !ready || !diagnostics) return;
-    // Error.toString() may contain a user's file path. Send the type only.
-    final frames = stack
-        .toString()
-        .split('\n')
-        .where((l) => l.trimLeft().startsWith('#'))
-        .take(35)
-        .join('\n');
+    // Error.toString() may contain a user's file path. Send the type only,
+    // plus stack frames rebuilt from a frame number, a symbol and, at most,
+    // a package:/dart: source location. Message lines, file: URIs, absolute
+    // paths and anything else on a frame line never cross the channel.
+    final frame = RegExp(
+      r'^\s*(#\d+)\s+(\S+)(?:\s+\(((?:package|dart):[^)\s]+)\))?',
+    );
+    final frames = <String>[];
+    for (final line in stack.toString().split('\n')) {
+      final match = frame.firstMatch(line);
+      if (match == null) continue;
+      var symbol = match.group(2)!;
+      if (symbol.contains('/') || symbol.contains('\\')) {
+        symbol = '<redacted>';
+      }
+      final location = match.group(3);
+      frames.add(
+        location == null
+            ? '${match.group(1)} $symbol'
+            : '${match.group(1)} $symbol ($location)',
+      );
+      if (frames.length == 35) break;
+    }
     try {
       await channel.invokeMethod<void>('recordError', {
         'kind': error.runtimeType.toString(),
-        'stack': frames,
+        'stack': frames.join('\n'),
       });
     } catch (_) {}
   }

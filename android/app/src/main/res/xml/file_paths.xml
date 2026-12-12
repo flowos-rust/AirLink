@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only AirLink's own folders can be handed to another app, one file at a
+     time and read-only. "documents" is where path_provider puts the
+     application documents directory, beside files/, which holds the
+     "AirLink Received" folder. -->
+<paths>
+    <files-path name="documents" path="../app_flutter/" />
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+</paths>

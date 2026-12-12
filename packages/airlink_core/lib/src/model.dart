@@ -130,7 +130,14 @@ class IncomingTransfer {
     required this.status,
     required this.bytesPerSecond,
     required this.updatedAt,
+    this.id = '',
   });
+
+  /// Local identifier of this announced batch, stable for its whole life
+  /// so its persisted resume queue can be updated instead of duplicated.
+  /// Random, never sent to the peer, and not a credential. Empty only for
+  /// values constructed without a server, such as previews and tests.
+  final String id;
   final String sender, address;
   final List<IncomingFileProgress> files;
   final bool knownQueue;

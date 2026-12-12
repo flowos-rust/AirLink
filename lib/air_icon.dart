@@ -108,6 +108,12 @@ class AirIcon extends StatelessWidget {
     Icons.history: '<path d="M3 10a9 9 0 1 1 1 7M3 3v7h7M12 7v5l4 3"/>',
     Icons.settings_outlined:
         '<circle cx="12" cy="12" r="4"/><path d="m9 3-1 3-3 1v3l-2 2 2 2v3l3 1 1 3h6l1-3 3-1v-3l2-2-2-2V7l-3-1-1-3Z"/>',
+    Icons.open_in_new:
+        '<path d="M14 4h6v6M20 4 11 13M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4"/>',
+    Icons.share_outlined:
+        '<circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.6 6.8-4.2M8.6 13.4l6.8 4.2"/>',
+    Icons.delete_outline:
+        '<path d="M4 6h16M9 6V4h6v2M6 6l1 15h10l1-15M10 11v6M14 11v6"/>',
     Icons.link:
         '<path d="m10 7 2-2a5 5 0 0 1 7 7l-3 3M14 17l-2 2a5 5 0 0 1-7-7l3-3m0 7 8-8"/>',
   };

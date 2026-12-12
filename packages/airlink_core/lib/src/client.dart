@@ -125,7 +125,6 @@ class AirLinkClient {
     return value;
   }
 
-
   // Receiver-side pause is cooperative. Let in-flight chunks finish, then
   // wait before retrying the rejected request; do not discard saved chunks.
   Future<T> _withReceivePause<T>(Future<T> Function() operation) async {
@@ -150,9 +149,12 @@ class AirLinkClient {
 
   Future<void> announceUploads(List<FileOffer> offers, String sender) async {
     try {
-      await _withReceivePause(() => json('POST', '/v1/uploads/batch', {
-        'sender': sender, 'files': offers.map((f) => f.toJson()).toList(),
-      }));
+      await _withReceivePause(
+        () => json('POST', '/v1/uploads/batch', {
+          'sender': sender,
+          'files': offers.map((f) => f.toJson()).toList(),
+        }),
+      );
     } on HttpException catch (e) {
       // Older receivers do not have the optional queue endpoint.
       if (e.message != 'Not found') rethrow;
@@ -259,7 +261,11 @@ class AirLinkClient {
     void Function(TransferProgress)? onProgress,
   }) async {
     paused = false;
-    final state = await _withReceivePause(() => json('POST', '/v1/uploads', offer.toJson())) as Map;
+    final state =
+        await _withReceivePause(
+              () => json('POST', '/v1/uploads', offer.toJson()),
+            )
+            as Map;
     if (state['complete'] == true) {
       onProgress?.call(
         TransferProgress(offer.name, offer.size, offer.size, 0, 0),
@@ -268,15 +274,19 @@ class AirLinkClient {
     }
     await _run(offer, (state['completed'] as List).cast<int>(), (i) async {
       await _withReceivePause(() async {
-      final r = await _request('PUT', '/v1/uploads/${offer.id}/$i');
-      r.contentLength = offer.lengthOf(i);
-      await r.addStream(
-        file.openRead(i * chunkSize, i * chunkSize + offer.lengthOf(i)),
-      );
-      await _jsonResponse(await r.close().timeout(const Duration(seconds: 45)));
+        final r = await _request('PUT', '/v1/uploads/${offer.id}/$i');
+        r.contentLength = offer.lengthOf(i);
+        await r.addStream(
+          file.openRead(i * chunkSize, i * chunkSize + offer.lengthOf(i)),
+        );
+        await _jsonResponse(
+          await r.close().timeout(const Duration(seconds: 45)),
+        );
       });
     }, onProgress);
-    await _withReceivePause(() => json('POST', '/v1/uploads/${offer.id}/finish'));
+    await _withReceivePause(
+      () => json('POST', '/v1/uploads/${offer.id}/finish'),
+    );
   }
 
   Future<File> download(

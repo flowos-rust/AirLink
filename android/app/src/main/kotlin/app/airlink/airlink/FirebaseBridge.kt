@@ -43,10 +43,14 @@ class FirebaseBridge(private val activity: Activity, messenger: BinaryMessenger)
                             val values = call.argument<Map<String, Any>>("parameters") ?: emptyMap()
                             val bundle = Bundle()
                             for ((key, value) in values) {
-                                if (key !in PARAMETERS) continue
-                                when (value) {
-                                    is Number -> bundle.putLong(key, value.toLong())
-                                    is String -> if (value in VALUES) bundle.putString(key, value)
+                                // Mirror of the Dart gate: values are allowlisted
+                                // per key, and file_count is the only, bounded,
+                                // numeric field.
+                                if (key == "file_count") {
+                                    val count = (value as? Number)?.toLong()
+                                    if (count != null && count in 0L..100000L) bundle.putLong(key, count)
+                                } else if (value is String && value in (VALUES[key] ?: emptySet())) {
+                                    bundle.putString(key, value)
                                 }
                             }
                             FirebaseAnalytics.getInstance(activity).logEvent(name, bundle)
@@ -55,8 +59,12 @@ class FirebaseBridge(private val activity: Activity, messenger: BinaryMessenger)
                     }
                     "recordError" -> {
                         if (ready && prefs.getBoolean("diagnostics", false)) {
-                            val kind = (call.argument<String>("kind") ?: "FlutterError").take(100)
+                            val rawKind = (call.argument<String>("kind") ?: "").take(100)
+                            val kind = if (KIND.matches(rawKind)) rawKind else "FlutterError"
+                            // Only rebuilt frames (see AppServices.recordError) are
+                            // accepted; any line carrying a path or message is dropped.
                             val stack = (call.argument<String>("stack") ?: "").take(8192)
+                                .lineSequence().filter { FRAME.matches(it) }.take(35).joinToString("\n")
                             val crash = FirebaseCrashlytics.getInstance()
                             crash.log("Flutter stack:\n$stack")
                             crash.recordException(IllegalStateException("Flutter: $kind"))
@@ -71,6 +79,13 @@ class FirebaseBridge(private val activity: Activity, messenger: BinaryMessenger)
 
     private fun applyDiagnostics(enabled: Boolean) {
         val analytics = FirebaseAnalytics.getInstance(activity)
+        if (!enabled) {
+            // Off also means nothing queued locally is sent later, and the
+            // previous app instance identifier is discarded. Consent and
+            // collection are (re)applied below, after the reset.
+            analytics.resetAnalyticsData()
+            FirebaseCrashlytics.getInstance().deleteUnsentReports()
+        }
         analytics.setConsent(mapOf(
             FirebaseAnalytics.ConsentType.ANALYTICS_STORAGE to if (enabled) FirebaseAnalytics.ConsentStatus.GRANTED else FirebaseAnalytics.ConsentStatus.DENIED,
             FirebaseAnalytics.ConsentType.AD_STORAGE to FirebaseAnalytics.ConsentStatus.DENIED,
@@ -132,7 +147,14 @@ class FirebaseBridge(private val activity: Activity, messenger: BinaryMessenger)
         const val TOPIC = "airlink_updates"
         const val PERMISSION_CODE = 992
         private val EVENTS = setOf("screen_view", "transfer_started", "transfer_completed", "transfer_paused", "pairing_completed", "media_selected")
-        private val PARAMETERS = setOf("screen_name", "direction", "file_count", "byte_bucket", "language", "source")
-        private val VALUES = setOf("home", "send", "receive", "activity", "settings", "upload", "download", "en", "ar", "photos", "videos", "music", "files", "small", "medium", "large")
+        private val VALUES = mapOf(
+            "screen_name" to setOf("home", "send", "receive", "activity", "settings"),
+            "direction" to setOf("upload", "download"),
+            "byte_bucket" to setOf("small", "medium", "large"),
+            "language" to setOf("en", "ar"),
+            "source" to setOf("photos", "videos", "music", "files")
+        )
+        private val KIND = Regex("[A-Za-z0-9_.\\\$<>,? ]+")
+        private val FRAME = Regex("""#\d+ [^\s/\\]+( \((package|dart):[^)\s]+\))?""")
     }
 }

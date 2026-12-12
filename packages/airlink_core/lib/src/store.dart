@@ -4,15 +4,70 @@ import 'package:path/path.dart' as p;
 import 'identity.dart';
 import 'model.dart';
 
+const int _gibibyte = 1024 * 1024 * 1024;
+
+/// Temporary receive allowance used until the user chooses another. It
+/// counts unfinished payload twice, because final verification briefly
+/// needs a second copy, so 20 GiB here is about 10 GiB of unfinished files.
+const int defaultReceiveQuotaBytes = 20 * _gibibyte;
+const int minReceiveQuotaBytes = 1 * _gibibyte;
+
+/// Twice the 1 TiB single-file limit, so the largest choice can still
+/// receive and verify one maximum-size file.
+const int maxReceiveQuotaBytes = 2 * 1024 * _gibibyte;
+
+/// Allowances a settings screen can offer as-is, in bytes.
+const List<int> receiveQuotaChoicesBytes = [
+  5 * _gibibyte,
+  10 * _gibibyte,
+  20 * _gibibyte,
+  50 * _gibibyte,
+  100 * _gibibyte,
+  250 * _gibibyte,
+  500 * _gibibyte,
+  1024 * _gibibyte,
+  2 * 1024 * _gibibyte,
+];
+
+/// Brings a user or stored value inside [minReceiveQuotaBytes] and
+/// [maxReceiveQuotaBytes]. The low-level [TransferStore] quota itself only
+/// has to be positive, which keeps small quotas testable.
+int clampReceiveQuotaBytes(int bytes) => bytes < minReceiveQuotaBytes
+    ? minReceiveQuotaBytes
+    : bytes > maxReceiveQuotaBytes
+    ? maxReceiveQuotaBytes
+    : bytes;
+
 /// Atomic chunk commits survive process restarts. No complete file enters RAM.
 class TransferStore {
   TransferStore(
     this.root, {
-    this.quota = 20 * 1024 * 1024 * 1024,
+    int quota = defaultReceiveQuotaBytes,
     this.freeSpace,
-  });
+  }) : _quota = quota {
+    if (quota <= 0) {
+      throw ArgumentError.value(quota, 'quota', 'must be positive');
+    }
+  }
   final Directory root;
-  final int quota;
+  int _quota;
+
+  /// Temporary receive allowance in bytes. Changing it takes effect for
+  /// the next newly prepared file; partials already on disk are never
+  /// deleted or refused because the allowance was lowered, and the real
+  /// free-space check in [prepare] still applies on top of it.
+  int get quota => _quota;
+  set quota(int bytes) {
+    if (bytes <= 0) {
+      throw ArgumentError.value(bytes, 'quota', 'must be positive');
+    }
+    _quota = bytes;
+  }
+
+  /// Unfinished files whose manifests were found on disk, for showing or
+  /// reconciling a persisted resume queue after a restart.
+  List<FileOffer> get unfinishedOffers => List.unmodifiable(_offers.values);
+  bool hasPartial(String offerId) => _offers.containsKey(offerId);
   final Future<int?> Function()? freeSpace;
   final Map<String, FileOffer> _offers = {};
   final Map<String, Future<void>> _locks = {};

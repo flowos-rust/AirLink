@@ -35,3 +35,103 @@ Firebase/AdMob are configured only for Android. No Apple Firebase config or iOS 
 ## Verification limits
 
 Automated tests check diagnostics opt-in, allowed event fields, no raw error-message upload, disabled services on desktop, safe handling of service failures, and consent/offline ad initialization gates. They do not prove that a production ad has filled, that an Analytics event has arrived, that a native crash report has arrived, or that an FCM message has been delivered. Those need an actual device and the service dashboards.
+
+## Audit status: what the repository proves, and what it does not
+
+Android was already linked to Firebase before this audit; no new project,
+app registration or configuration file was created, and none is needed for
+the code to build. Checked from the repository, without printing any
+configuration value:
+
+- `android/app/google-services.json` exists, is committed, contains exactly
+  one Android client, and that client's package name matches both the
+  `applicationId` and the `namespace` in `android/app/build.gradle.kts`.
+  Project information and non-empty client key/app-id fields are present.
+  It is a client configuration, not an Admin SDK or service-account key; no
+  service-account credential exists in the repository and none must be added.
+- The Google Services and Crashlytics Gradle plugins are applied, and
+  Analytics, Crashlytics and Messaging come from the Firebase BoM. The
+  manifest disables Analytics collection, Crashlytics collection and
+  Messaging auto-init by default, so a fresh install collects nothing and
+  creates no FCM token until the user opts in.
+- Both options are independent and off by default. Turning on update
+  notifications does not enable diagnostics, and turning diagnostics off
+  denies consent again, stops collection, resets local Analytics data and
+  deletes unsent Crashlytics reports. Data already received by Google is not
+  recalled by the switch; retention and deletion are console settings.
+- Event fields are allowlisted per key on both sides of the Flutter/Kotlin
+  channel: a value that is valid for one field is dropped from every other
+  field, string fields accept no numbers, and `file_count` is the only
+  numeric field and is bounded. Sizes are coarse buckets. Error reports carry
+  the Dart error type and stack frames rebuilt from a frame number, a symbol
+  and at most a `package:`/`dart:` location, so error messages, `file:` URIs,
+  absolute paths, addresses and pairing secrets cannot ride along. The
+  Kotlin side re-checks every line.
+- Local transfer stays local and account-free: no Firebase Auth, Firestore,
+  Storage or cloud relay is used, and no file, filename, peer address or
+  pairing secret is sent to Firebase. Desktop and Apple builds make no
+  service calls at all.
+
+Two honest caveats about the optional services themselves. When a user opts
+in, the Firebase SDKs also handle Google's standard app/device/session
+metadata for that service, and Google's servers necessarily see the device's
+public internet address, as with any internet request; the allowlist above
+limits what AirLink adds, and ad storage/personalization consent stays
+denied. And FCM topic subscribe/unsubscribe and token deletion are network
+operations: made offline, they take effect when the device reconnects, so a
+notification already in flight can still arrive shortly after updates are
+turned off.
+
+None of this proves anything about the live console. A repository cannot show
+that Analytics is enabled for the project, that an event or crash arrived,
+that the topic exists, or that the configuration still matches the console
+if the project was changed there. Only the owner checks below can.
+
+## Owner checklist: Firebase console and a real device
+
+1. In the Firebase console for this project, confirm the Android app is the
+   one named at the top of this file, and that Google Analytics is enabled
+   and linked. If the console configuration was ever re-downloaded or the
+   app re-registered, replace `android/app/google-services.json` with the
+   fresh download and re-check that it holds one client matching the
+   application ID. Consider restricting the client API key to this Android
+   app in Google Cloud; never download or commit a service-account key for
+   the app.
+2. Install a current build on a real Android device with Google Play
+   services. Before opting in, confirm Settings shows both switches off.
+3. Analytics: enable usage statistics, then use the app (open screens, make
+   a local transfer) and look for the events in Analytics DebugView or
+   Realtime. DebugView needs the debug flag for the package named above
+   (`adb shell setprop debug.firebase.analytics.app <package>`; clear it
+   afterwards with `adb shell setprop debug.firebase.analytics.app .none.`).
+   Check that the parameters are only the allowlisted fields. Standard
+   reports can lag well behind DebugView.
+4. Crashlytics: open the Crashlytics console once so the project is set up,
+   keep diagnostics on, and confirm a report arrives. AirLink ships no
+   test-crash button, so a deliberate native crash needs a throwaway test
+   build that is never distributed; a Dart error appears as a non-fatal with
+   its type and sanitized frames. Native Flutter engine C/C++ symbolication
+   is still not configured.
+5. Messaging: enable update notifications, accept the Android 13+
+   permission, send a test announcement to the `airlink_updates` topic, and
+   check foreground and background delivery and that a tap only opens
+   AirLink. Then turn updates off while online and confirm a further
+   announcement is not delivered. Force-stopped apps and devices without
+   Google Play services may not receive FCM at all.
+6. Ads: publish the applicable Privacy & messaging message in AdMob, and
+   verify the banner with test ads only.
+7. Finally, turn both switches off, disconnect the internet, and confirm a
+   local transfer still works end to end.
+
+## iOS and other platforms
+
+There is no Apple Firebase configuration in this repository: no
+`GoogleService-Info.plist`, no Firebase SDK dependency and no iOS service
+bridge, so iOS is **not** linked to Firebase and no configuration was
+invented for it. Adding it is an owner decision and real work, not a file
+drop: register the iOS app in the Firebase console, add the downloaded
+plist, integrate the Firebase iOS SDK and an equivalent opt-in bridge with
+the same privacy gates, and for notifications provide an APNs key and the
+push entitlement through a paid Apple developer account. Until then, Apple
+and desktop builds transfer files locally with no diagnostics, update
+notifications or ads.
