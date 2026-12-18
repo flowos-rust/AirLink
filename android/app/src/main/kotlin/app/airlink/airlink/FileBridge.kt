@@ -53,7 +53,9 @@ class FileBridge(private val activity: Activity, messenger: BinaryMessenger) {
                             md.update(buffer, 0, read)
                         }
                     }
-                    md.digest().joinToString("") { "%02x".format(it) }
+                    md.digest().joinToString("") {
+                        String.format(Locale.US, "%02x", it)
+                    }
                 }
             } catch (_: Exception) {
                 null
