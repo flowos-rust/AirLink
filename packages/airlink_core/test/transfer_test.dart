@@ -35,10 +35,10 @@ void main() {
     final w = AdaptiveWindow();
     for (var i = 1; i < 40; i++) {
       w.sample(i * 100);
-      expect(w.workers, inInclusiveRange(1, 4));
+      expect(w.workers, inInclusiveRange(1, 6));
     }
     w.sample(0, failed: true);
-    expect(w.workers, lessThanOrEqualTo(2));
+    expect(w.workers, lessThanOrEqualTo(3));
   });
   test(
     'storage quota and actual free space are enforced before receipt',

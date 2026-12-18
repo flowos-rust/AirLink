@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:airlink_core/airlink_core.dart';
 import 'package:flutter/services.dart';
 
 /// Opening and sharing a received file with the operating system.
@@ -18,6 +19,22 @@ abstract final class FileActions {
   static const channel = MethodChannel('app.airlink.airlink/files');
 
   static bool get canShare => Platform.isAndroid || Platform.isIOS;
+
+  /// Routes file hashing to Android's hardware-accelerated MessageDigest.
+  /// Pure-Dart SHA-256 was the pre-transfer stall on large files; other
+  /// platforms keep the portable implementation.
+  static void installNativeHash() {
+    if (!Platform.isAndroid) return;
+    nativeHashFile = (path) async {
+      try {
+        return await channel.invokeMethod<String>('sha256', {'path': path});
+      } on PlatformException {
+        return null;
+      } on MissingPluginException {
+        return null;
+      }
+    };
+  }
 
   static Future<bool> open(String path) async {
     if (!File(path).existsSync()) return false;

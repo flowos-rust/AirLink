@@ -8,6 +8,9 @@ import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+import kotlin.concurrent.thread
 import java.util.Locale
 
 /**
@@ -22,9 +25,40 @@ class FileBridge(private val activity: Activity, messenger: BinaryMessenger) {
             val path = call.argument<String>("path")
             when (call.method) {
                 "open" -> result.success(path?.let { open(it) } ?: false)
+                "sha256" -> {
+                    if (path == null) result.success(null) else sha256(path, result)
+                }
                 "share" -> result.success(path?.let { share(it) } ?: false)
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    /**
+     * Hardware-accelerated SHA-256 on a background thread. Hashing runs
+     * before the first byte and after the last one; the pure-Dart
+     * implementation made a 500 MiB file feel stuck for tens of seconds.
+     */
+    private fun sha256(path: String, result: MethodChannel.Result) {
+        thread(name = "airlink-sha256") {
+            val digest = try {
+                val file = File(path)
+                if (!file.isFile) null else {
+                    val md = MessageDigest.getInstance("SHA-256")
+                    FileInputStream(file).use { input ->
+                        val buffer = ByteArray(1024 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            md.update(buffer, 0, read)
+                        }
+                    }
+                    md.digest().joinToString("") { "%02x".format(it) }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            activity.runOnUiThread { result.success(digest) }
         }
     }
 

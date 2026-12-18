@@ -23,6 +23,7 @@ const neon = Color(0xFFB2FF40),
     muted = Color(0xFFA4AF9D);
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FileActions.installNativeHash();
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
     unawaited(
@@ -1761,8 +1762,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
               title: Text(tr('Automatic tuning', 'الضبط التلقائي')),
               subtitle: Text(
                 tr(
-                  '1–4 connections · 2 MiB chunks · persistent resume',
-                  '1–4 اتصالات · أجزاء 2 ميغابايت · حفظ الاستئناف',
+                  '1–6 connections · 2 MiB chunks · persistent resume',
+                  '1–6 اتصالات · أجزاء 2 ميغابايت · حفظ الاستئناف',
                 ),
               ),
             ),

@@ -77,7 +77,7 @@ class AirLinkClient {
     // including certificates that would otherwise be trusted by the OS.
     _http = HttpClient(context: SecurityContext(withTrustedRoots: false))
       ..connectionTimeout = const Duration(seconds: 10)
-      ..maxConnectionsPerHost = 4
+      ..maxConnectionsPerHost = 6
       ..badCertificateCallback = (cert, host, port) =>
           host == link.uri.host &&
           port == link.uri.port &&
@@ -209,45 +209,84 @@ class AirLinkClient {
     );
     try {
       report();
+      // Continuous workers, no batch barrier: a finished connection takes
+      // the next chunk at once instead of idling until the slowest chunk
+      // of its batch lands. The adaptive window still bounds concurrency.
       var cursor = 0;
-      while (cursor < missing.length) {
-        if (paused) throw TransferCancelled();
-        final batch = missing.skip(cursor).take(window.workers).toList();
-        final sample = Stopwatch()..start();
-        var failed = false;
-        await Future.wait(
-          batch.map((i) async {
-            for (var attempt = 0; ; attempt++) {
-              if (paused) throw TransferCancelled();
-              try {
-                await transfer(i);
-                break;
-              } catch (_) {
-                failed = true;
-                if (attempt >= 3 || paused) rethrow;
-                await Future<void>.delayed(
-                  Duration(milliseconds: 300 * (1 << attempt)),
-                );
-              }
-            }
-            done += offer.lengthOf(i);
-            measuredBytes += offer.lengthOf(i);
-          }),
-        );
-        final batchBytes = batch.fold<int>(
-          0,
-          (sum, i) => sum + offer.lengthOf(i),
-        );
+      var active = 0;
+      var failed = false;
+      Object? failure;
+      StackTrace? failureTrace;
+      final finished = Completer<void>();
+      var sampleWatch = Stopwatch()..start();
+      var sampleBytes = 0;
+      void maybeSample() {
+        if (sampleWatch.elapsedMilliseconds < 2000) return;
         window.sample(
-          batchBytes /
-              (sample.elapsedMicroseconds / 1000000).clamp(
+          sampleBytes /
+              (sampleWatch.elapsedMicroseconds / 1000000).clamp(
                 .001,
                 double.infinity,
               ),
           failed: failed,
         );
-        cursor += batch.length;
-        report();
+        failed = false;
+        sampleBytes = 0;
+        sampleWatch = Stopwatch()..start();
+      }
+
+      void pump() {
+        while (failure == null &&
+            !paused &&
+            active < window.workers &&
+            cursor < missing.length) {
+          final i = missing[cursor++];
+          active++;
+          () async {
+            try {
+              for (var attempt = 0; ; attempt++) {
+                if (paused) throw TransferCancelled();
+                try {
+                  await transfer(i);
+                  break;
+                } catch (_) {
+                  failed = true;
+                  if (attempt >= 3 || paused) rethrow;
+                  await Future<void>.delayed(
+                    Duration(milliseconds: 300 * (1 << attempt)),
+                  );
+                }
+              }
+              done += offer.lengthOf(i);
+              measuredBytes += offer.lengthOf(i);
+              sampleBytes += offer.lengthOf(i);
+              maybeSample();
+              report();
+            } catch (e, trace) {
+              failure ??= e;
+              failureTrace ??= trace;
+            } finally {
+              active--;
+              if (failure != null || paused) {
+                if (active == 0 && !finished.isCompleted) finished.complete();
+              } else if (cursor >= missing.length && active == 0) {
+                if (!finished.isCompleted) finished.complete();
+              } else {
+                pump();
+              }
+            }
+          }();
+        }
+        if (missing.isEmpty && !finished.isCompleted) finished.complete();
+        if (paused && active == 0 && !finished.isCompleted) {
+          finished.complete();
+        }
+      }
+
+      pump();
+      await finished.future;
+      if (failure != null) {
+        Error.throwWithStackTrace(failure!, failureTrace!);
       }
       if (paused) throw TransferCancelled();
     } finally {

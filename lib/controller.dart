@@ -252,6 +252,27 @@ class AirLinkController extends ChangeNotifier {
     }
   }
 
+  /// Hashes/prepares picked files three at a time instead of one after
+  /// another, so a queue of large files stops feeling like a hang before
+  /// the transfer can even start.
+  Future<void> _shareAll(List<(File, String)> files) async {
+    var cursor = 0;
+    Future<void> worker() async {
+      while (cursor < files.length) {
+        final (file, name) = files[cursor++];
+        status(tr('Preparing $name…', 'جارٍ تجهيز $name…'));
+        final item = await server!.share(file, relativeName: name);
+        selected.removeWhere((f) => f.offer.id == item.offer.id);
+        selected.add(item);
+        notifyListeners();
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < 3 && i < files.length; i++) worker(),
+    ]);
+  }
+
   Future<void> connectQr(String payload) async {
     final qr = PairingQr.parse(payload, checkExpiry: false);
     Object? failure;
@@ -275,12 +296,7 @@ class AirLinkController extends ChangeNotifier {
     try {
       await host();
       if (server == null) return;
-      for (final (file, name) in files) {
-        status(tr('Preparing $name…', 'جارٍ تجهيز $name…'));
-        final item = await server!.share(file, relativeName: name);
-        selected.removeWhere((f) => f.offer.id == item.offer.id);
-        selected.add(item);
-      }
+      await _shareAll(files);
       tab = 1;
       status(
         tr(
@@ -620,12 +636,7 @@ class AirLinkController extends ChangeNotifier {
           if (f.path != null) paths.add((File(f.path!), f.name));
         }
       }
-      for (final (file, name) in paths) {
-        status(tr('Preparing $name…', 'جارٍ تجهيز $name…'));
-        final item = await server!.share(file, relativeName: name);
-        selected.removeWhere((f) => f.offer.id == item.offer.id);
-        selected.add(item);
-      }
+      await _shareAll(paths);
       tab = 1;
       status(
         tr(

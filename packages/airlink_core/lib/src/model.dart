@@ -87,13 +87,13 @@ class TransferProgress {
 
 /// Additive increase / multiplicative decrease, capped to bound RAM and sockets.
 class AdaptiveWindow {
-  int workers = 2;
+  int workers = 4;
   double _previous = 0;
   void sample(double bytesPerSecond, {bool failed = false}) {
     if (failed) {
       workers = max(1, workers ~/ 2);
     } else if (_previous == 0 || bytesPerSecond > _previous * 1.08) {
-      workers = min(4, workers + 1);
+      workers = min(6, workers + 1);
     } else if (bytesPerSecond < _previous * .65) {
       workers = max(1, workers - 1);
     }
