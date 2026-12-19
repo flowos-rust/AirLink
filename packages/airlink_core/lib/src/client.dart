@@ -76,7 +76,7 @@ class AirLinkClient {
     // Empty trust store forces every server through certificate pin validation,
     // including certificates that would otherwise be trusted by the OS.
     _http = HttpClient(context: SecurityContext(withTrustedRoots: false))
-      ..connectionTimeout = const Duration(seconds: 10)
+      ..connectionTimeout = const Duration(seconds: 4)
       // Headroom above the chunk window so control requests (status,
       // finish) never queue behind chunk uploads for a connection.
       ..maxConnectionsPerHost = 8
@@ -121,7 +121,7 @@ class AirLinkClient {
   Future<HttpClientRequest> _request(String method, String path) async {
     final request = await _http
         .openUrl(method, _url(path))
-        .timeout(const Duration(seconds: 20));
+        .timeout(const Duration(seconds: 6));
     request.followRedirects = false;
     if (token != null) request.headers.set('Authorization', 'Bearer $token');
     return request;
@@ -239,7 +239,7 @@ class AirLinkClient {
       ),
     );
     final timer = Timer.periodic(
-      const Duration(milliseconds: 250),
+      const Duration(milliseconds: 500),
       (_) => report(),
     );
     try {
@@ -256,7 +256,7 @@ class AirLinkClient {
       var sampleWatch = Stopwatch()..start();
       var sampleBytes = 0;
       void maybeSample() {
-        if (sampleWatch.elapsedMilliseconds < 2000) return;
+        if (sampleWatch.elapsedMilliseconds < 1000) return;
         window.sample(
           sampleBytes /
               (sampleWatch.elapsedMicroseconds / 1000000).clamp(
@@ -353,7 +353,7 @@ class AirLinkClient {
     // A chunk failure must not turn the parallel digest into an
     // unhandled async error; awaiting it later still throws.
     pendingDigest?.then((_) {}, onError: (_) {});
-    final state =
+    var state =
         await _withReceivePause(
               () => json('POST', '/v1/uploads', offer.toJson()),
             )
@@ -364,24 +364,108 @@ class AirLinkClient {
       );
       return;
     }
-    await _run(offer, (state['completed'] as List).cast<int>(), (i) async {
-      await _withReceivePause(() async {
-        final r = await _request('PUT', '/v1/uploads/${offer.id}/$i');
-        r.contentLength = offer.lengthOf(i);
-        // Stream unbuffered so a stalled socket pauses the file read and
-        // the idle timeout below can actually detect the stall instead
-        // of hanging forever with no progress.
-        r.bufferOutput = false;
-        await r.addStream(
-          file
-              .openRead(i * chunkSize, i * chunkSize + offer.lengthOf(i))
-              .timeout(const Duration(seconds: 45)),
+    // One persistent TLS connection streams the whole file. The old
+    // per-chunk requests paid a request/response round trip, a file
+    // open and a receiver write-close for every 2 MiB, which capped a
+    // phone hotspot near 1 MB/s. A dropped stream resumes from the
+    // receiver's contiguous byte count; receivers too old for the
+    // stream endpoint fall back to chunks.
+    var streamed = false;
+    for (var attempt = 0; attempt < 8 && !streamed; attempt++) {
+      if (paused) throw TransferCancelled();
+      final offset = (state['contiguousBytes'] as num?)?.toInt() ?? 0;
+      if (offset >= offer.size) {
+        streamed = true;
+        break;
+      }
+      final watch = Stopwatch()..start();
+      var sent = offset;
+      var lastReport = 0;
+      void report() {
+        final elapsed = watch.elapsedMicroseconds / 1000000;
+        onProgress?.call(
+          TransferProgress(
+            offer.name,
+            sent,
+            offer.size,
+            elapsed <= 0 ? 0 : (sent - offset) / elapsed,
+            1,
+          ),
         );
-        await _jsonResponse(
-          await r.close().timeout(const Duration(seconds: 120)),
+      }
+
+      final timer = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => report(),
+      );
+      try {
+        report();
+        await _withReceivePause(() async {
+          final r = await _request(
+            'PUT',
+            '/v1/uploads/${offer.id}/stream?offset=$offset',
+          );
+          r.contentLength = offer.size - offset;
+          r.bufferOutput = true;
+          await r.addStream(
+            file
+                .openRead(offset)
+                .map((data) {
+                  sent += data.length;
+                  if (sent - lastReport >= 4 * 1024 * 1024) {
+                    lastReport = sent;
+                    report();
+                  }
+                  return data;
+                })
+                .timeout(const Duration(seconds: 45)),
+          );
+          await _jsonResponse(
+            await r.close().timeout(const Duration(minutes: 5)),
+          );
+        });
+        streamed = true;
+      } on AirLinkHttpException catch (e) {
+        // Older receiver: no stream endpoint. Chunk path below.
+        if (e.statusCode == 400 || e.statusCode == 404) break;
+        if (attempt >= 7 || !isRetryableTransferError(e)) rethrow;
+      } catch (e) {
+        if (attempt >= 7 || paused || !isRetryableTransferError(e)) rethrow;
+      } finally {
+        timer.cancel();
+      }
+      if (!streamed) {
+        await Future<void>.delayed(
+          Duration(milliseconds: 500 * (1 << attempt.clamp(0, 4))),
         );
-      });
-    }, onProgress);
+        state =
+            await _withReceivePause(
+                  () => json('POST', '/v1/uploads', offer.toJson()),
+                )
+                as Map;
+        if (state['complete'] == true) return;
+      }
+    }
+    if (!streamed) {
+      await _run(offer, (state['completed'] as List).cast<int>(), (i) async {
+        await _withReceivePause(() async {
+          final r = await _request('PUT', '/v1/uploads/${offer.id}/$i');
+          r.contentLength = offer.lengthOf(i);
+          r.bufferOutput = true;
+          await r.addStream(
+            file
+                .openRead(
+                  i * offer.chunkSizeBytes,
+                  i * offer.chunkSizeBytes + offer.lengthOf(i),
+                )
+                .timeout(const Duration(seconds: 45)),
+          );
+          await _jsonResponse(
+            await r.close().timeout(const Duration(seconds: 120)),
+          );
+        });
+      }, onProgress);
+    }
     if (pendingDigest != null) {
       final digest = await pendingDigest;
       await _withReceivePause(
@@ -422,7 +506,7 @@ class AirLinkClient {
     pendingDigest?.then((_) {}, onError: (_) {});
     await _run(offer, await store.completed(offer.id), (i) async {
       final r = await _request('GET', '/v1/files/${offer.id}');
-      final start = i * chunkSize;
+      final start = i * offer.chunkSizeBytes;
       r.headers.set('Range', 'bytes=$start-${start + offer.lengthOf(i) - 1}');
       final response = await r.close().timeout(const Duration(seconds: 60));
       if (response.statusCode != 206 ||

@@ -34,7 +34,7 @@ void main() {
   });
   test('adaptive window is bounded and backs off on failure', () {
     final w = AdaptiveWindow();
-    expect(w.workers, 2, reason: 'starts gently on phone Wi-Fi');
+    expect(w.workers, 4, reason: 'starts at the chunk budget');
     for (var i = 1; i < 40; i++) {
       w.sample(i * 100);
       expect(w.workers, inInclusiveRange(1, 4));
@@ -77,7 +77,7 @@ void main() {
     'storage quota and actual free space are enforced before receipt',
     () async {
       final f = FileOffer(name: 'space.bin', size: 10, digest: '1' * 64);
-      final quota = TransferStore(Directory('${temp.path}/quota'), quota: 19);
+      final quota = TransferStore(Directory('${temp.path}/quota'), quota: 9);
       await quota.initialize();
       await expectLater(quota.prepare(f), throwsA(isA<FileSystemException>()));
       final disk = TransferStore(
@@ -396,6 +396,86 @@ void main() {
     },
     timeout: const Timeout(Duration(minutes: 1)),
   );
+
+  test('stale QR token is refused by name, never by approval', () async {
+    var approvals = 0;
+    final server = AirLinkServer(
+      identity: identity,
+      store: TransferStore(Directory('${temp.path}/stale-qr')),
+      name: 'Receiver',
+      approvePair: (_) async {
+        approvals++;
+        return true;
+      },
+    );
+    await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+    final client = AirLinkClient(
+      PeerLink(
+        Uri.parse('https://127.0.0.1:${server.port}'),
+        identity.fingerprint,
+      ),
+    );
+    addTearDown(() async {
+      client.close();
+      await server.close();
+    });
+    await expectLater(
+      client.pairQr('stale-secret'),
+      throwsA(
+        isA<AirLinkHttpException>().having(
+          (e) => e.message,
+          'message',
+          contains('QR token mismatch'),
+        ),
+      ),
+    );
+    expect(approvals, 0, reason: 'QR flow must never prompt approval');
+  });
+
+  test('streamed upload resumes from contiguous bytes after restart', () async {
+    final root = Directory('${temp.path}/stream-resume');
+    var store = TransferStore(root);
+    await store.initialize();
+    final bytes = List<int>.generate(100000, (i) => i % 249);
+    final offer = FileOffer(
+      name: 'stream.bin',
+      size: bytes.length,
+      digest: sha256.convert(bytes).toString(),
+    );
+    await store.prepare(offer);
+    final landed = await store.writeStream(
+      offer.id,
+      0,
+      Stream.fromIterable([bytes.sublist(0, 40000)]),
+    );
+    expect(landed, 40000);
+    // Restart: the resume offset survives, no chunk files involved.
+    store = TransferStore(root);
+    await store.initialize();
+    expect(await store.contiguousBytes(offer.id), 40000);
+    await store.writeStream(
+      offer.id,
+      40000,
+      Stream.fromIterable([bytes.sublist(40000)]),
+    );
+    final output = await store.finish(offer.id);
+    expect(await output.readAsBytes(), bytes);
+  });
+
+  test('offer chunk size rides the wire; legacy offers keep 2 MiB', () {
+    final fresh = FileOffer(name: 'a.bin', size: 10, digest: '1' * 64);
+    expect(fresh.chunkSizeBytes, 8 * 1024 * 1024);
+    expect(FileOffer.fromJson(fresh.toJson()).chunkSizeBytes, 8 * 1024 * 1024);
+    final legacy = FileOffer.fromJson({
+      'id': fresh.id,
+      'name': 'a.bin',
+      'size': 10,
+      'sha256': '1' * 64,
+      'chunkSize': 2 * 1024 * 1024,
+    });
+    expect(legacy.chunkSizeBytes, 2 * 1024 * 1024);
+    expect(legacy.lengthOf(0), 10);
+  });
 
   test('three files upload concurrently under one chunk budget', () async {
     final server = AirLinkServer(

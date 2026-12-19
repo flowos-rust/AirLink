@@ -97,7 +97,7 @@ class ResumeQueueItem {
     // FileOffer already validates name, size and digest. The derived id and
     // the chunk size must also match, so edited metadata cannot point a
     // queue at different chunks than the ones on disk.
-    if (raw['id'] != offer.id || raw['chunkSize'] != chunkSize) {
+    if (raw['id'] != offer.id || raw['chunkSize'] != offer.chunkSizeBytes) {
       throw const FormatException('Resume offer does not match its id');
     }
     final modified = json['sourceModifiedAt'];

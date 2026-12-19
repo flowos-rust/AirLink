@@ -322,12 +322,26 @@ class AirLinkServer {
           }, 429);
           return;
         }
-        attempts.add(now);
         final data = await _body(r);
         final viaQr = data['qrToken'] is String && data['qrToken'] == qrSecret;
-        if (now.isAfter(_codeExpires) || (!viaQr && data['code'] != code)) {
-          _json(r, {'error': 'Incorrect or expired code'}, 403);
-          return;
+        if (!viaQr || now.isAfter(_codeExpires)) {
+          // Only failures count against the rate limit; counting every
+          // attempt locked out legitimate candidate-address retries.
+          attempts.add(now);
+          if (data['qrToken'] is String) {
+            // A QR pairing never falls back to an approval prompt:
+            // the secret is stale or rotated, so say exactly that.
+            _json(r, {
+              'error': now.isAfter(_codeExpires)
+                  ? 'QR expired. Scan a fresh QR.'
+                  : 'QR token mismatch. Scan a fresh QR.',
+            }, 403);
+            return;
+          }
+          if (now.isAfter(_codeExpires) || data['code'] != code) {
+            _json(r, {'error': 'Incorrect or expired code'}, 403);
+            return;
+          }
         }
         _pairPending.add(ip);
         bool accepted;
@@ -564,7 +578,12 @@ class AirLinkServer {
           _resumeBytes[f.id]!,
           IncomingFileStatus.receiving,
         );
-        _json(r, {'id': f.id, 'completed': completed, 'complete': false});
+        _json(r, {
+          'id': f.id,
+          'completed': completed,
+          'complete': false,
+          'contiguousBytes': await store.contiguousBytes(f.id),
+        });
         return;
       }
       if (path.length >= 3 && path[0] == 'v1' && path[1] == 'uploads') {
@@ -630,6 +649,44 @@ class AirLinkServer {
           _receiveTimers.remove(id);
           _resumeBytes.remove(id);
           _json(r, {'saved': file.uri.pathSegments.last});
+          return;
+        }
+        if (path.length == 4 && path[3] == 'stream' && r.method == 'PUT') {
+          // One persistent TLS connection for the whole file. The
+          // per-chunk endpoint below stays for older senders.
+          final offset = int.tryParse(r.uri.queryParameters['offset'] ?? '');
+          final f = store.offer(id);
+          if (offset == null || offset < 0 || offset > f.size) {
+            throw const FormatException('Invalid stream offset');
+          }
+          _activeUploads++;
+          try {
+            var lastReport = 0;
+            final received = await store.writeStream(
+              id,
+              offset,
+              r.timeout(const Duration(seconds: 60)),
+              onBytes: (total) {
+                if (total - lastReport < 4 * 1024 * 1024) return;
+                lastReport = total;
+                final elapsed =
+                    (_receiveTimers[id]?.elapsedMicroseconds ?? 1) / 1000000;
+                final speed =
+                    (total - (_resumeBytes[id] ?? 0)) / max(.001, elapsed);
+                _incomingUpdate(
+                  batch,
+                  f,
+                  total,
+                  IncomingFileStatus.receiving,
+                  speed: speed,
+                );
+              },
+            );
+            _incomingUpdate(batch, f, received, IncomingFileStatus.receiving);
+            _json(r, {'received': received});
+          } finally {
+            _activeUploads--;
+          }
           return;
         }
         if (path.length == 4 && r.method == 'PUT') {

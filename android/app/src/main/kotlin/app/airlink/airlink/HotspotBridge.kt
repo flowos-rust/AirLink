@@ -8,7 +8,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
+import android.util.SparseIntArray
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Handler
@@ -30,8 +32,12 @@ import io.flutter.plugin.common.MethodChannel
  * sockets use the hotspot despite it having no internet. Android
  * shows its own one-time connect dialog; no app can bypass it.
  *
- * Every failure answers null/false; Dart falls back to shared Wi-Fi
- * guidance instead of hanging.
+ * Every failure answers a structured status map (denied, permanently
+ * denied, OEM failure reason, exception) so Dart can say exactly what
+ * happened in Arabic instead of failing silently. On Android 13+ the
+ * hotspot is requested on the 5 GHz band first (SHAREit-class speeds
+ * need it; 2.4 GHz caps far lower), falling back to the default band
+ * when the OEM refuses.
  */
 class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) {
     private val wifi: WifiManager =
@@ -40,7 +46,8 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
         activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
-    private var hotspotInfo: Map<String, String?>? = null
+    private var hotspotInfo: Map<String, Any?>? = null
+    private var triedFiveGhz = false
     private var startReply: MethodChannel.Result? = null
     private var permissionReply: MethodChannel.Result? = null
 
@@ -82,7 +89,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
             return
         }
         if (startReply != null || permissionReply != null) {
-            result.success(null)
+            result.success(mapOf("status" to "busy"))
             return
         }
         val permission = requiredPermission()
@@ -103,51 +110,90 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             launchHotspot(reply)
         } else {
-            reply.success(null)
+            val permanent = !activity.shouldShowRequestPermissionRationale(
+                requiredPermission()
+            )
+            reply.success(
+                mapOf(
+                    "status" to if (permanent) "denied_permanent" else "denied"
+                )
+            )
         }
     }
 
     private fun launchHotspot(result: MethodChannel.Result) {
         if (Build.VERSION.SDK_INT < 26) {
-            result.success(null)
+            result.success(mapOf("status" to "unsupported"))
             return
         }
         startReply = result
+        triedFiveGhz = false
+        launchHotspotAttempt()
+    }
+
+    private fun launchHotspotAttempt() {
+        val callback = object : WifiManager.LocalOnlyHotspotCallback() {
+            override fun onStarted(
+                started: WifiManager.LocalOnlyHotspotReservation
+            ) {
+                reservation = started
+                val info = describe(started)
+                hotspotInfo = info
+                answerStart(info ?: mapOf("status" to "no_credentials"))
+            }
+
+            override fun onStopped() {
+                reservation = null
+                hotspotInfo = null
+                answerStart(mapOf("status" to "stopped"))
+            }
+
+            override fun onFailed(reason: Int) {
+                reservation = null
+                hotspotInfo = null
+                if (triedFiveGhz) {
+                    triedFiveGhz = false
+                    launchHotspotAttempt()
+                    return
+                }
+                answerStart(mapOf("status" to "failed", "reason" to reason))
+            }
+        }
         try {
-            wifi.startLocalOnlyHotspot(
-                object : WifiManager.LocalOnlyHotspotCallback() {
-                    override fun onStarted(
-                        started: WifiManager.LocalOnlyHotspotReservation
-                    ) {
-                        reservation = started
-                        val info = describe(started)
-                        hotspotInfo = info
-                        answerStart(info)
-                    }
-
-                    override fun onStopped() {
-                        reservation = null
-                        hotspotInfo = null
-                        answerStart(null)
-                    }
-
-                    override fun onFailed(reason: Int) {
-                        reservation = null
-                        hotspotInfo = null
-                        answerStart(null)
-                    }
-                },
-                Handler(Looper.getMainLooper())
+            if (Build.VERSION.SDK_INT >= 33 && !triedFiveGhz) {
+                triedFiveGhz = true
+                val channels = SparseIntArray()
+                channels.put(SoftApConfiguration.BAND_5GHZ, 0)
+                val config = SoftApConfiguration.Builder()
+                    .setChannels(channels)
+                    .build()
+                wifi.startLocalOnlyHotspotWithConfiguration(
+                    config,
+                    { command -> Handler(Looper.getMainLooper()).post(command) },
+                    callback
+                )
+            } else {
+                wifi.startLocalOnlyHotspot(
+                    callback,
+                    Handler(Looper.getMainLooper())
+                )
+            }
+        } catch (e: Exception) {
+            if (triedFiveGhz) {
+                triedFiveGhz = false
+                launchHotspotAttempt()
+                return
+            }
+            answerStart(
+                mapOf(
+                    "status" to "exception",
+                    "reason" to e.javaClass.simpleName
+                )
             )
-        } catch (_: Exception) {
-            // SecurityException when an OEM still wants location, or
-            // IllegalStateException when a hotspot is already running
-            // outside the app. Dart shows the fallback guidance.
-            answerStart(null)
         }
     }
 
-    private fun answerStart(info: Map<String, String?>?) {
+    private fun answerStart(info: Map<String, Any?>) {
         val reply = startReply ?: return
         startReply = null
         try {
@@ -159,12 +205,20 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
 
     private fun describe(
         started: WifiManager.LocalOnlyHotspotReservation
-    ): Map<String, String?>? {
+    ): Map<String, Any?>? {
         var ssid: String? = null
         var passphrase: String? = null
+        var band: String? = null
         if (Build.VERSION.SDK_INT >= 30) {
             val config = started.softApConfiguration
             passphrase = config.passphrase
+            val channels = config.channels
+            band = when {
+                channels.get(SoftApConfiguration.BAND_5GHZ, -1) >= 0 -> "5GHz"
+                channels.get(SoftApConfiguration.BAND_6GHZ, -1) >= 0 -> "6GHz"
+                channels.get(SoftApConfiguration.BAND_2GHZ, -1) >= 0 -> "2.4GHz"
+                else -> null
+            }
             ssid = if (Build.VERSION.SDK_INT >= 33) {
                 config.wifiSsid?.toString()
             } else {
@@ -178,7 +232,12 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
             passphrase = config?.preSharedKey
         }
         val cleanSsid = ssid?.trim('"')?.takeIf { it.isNotEmpty() } ?: return null
-        return mapOf("ssid" to cleanSsid, "passphrase" to passphrase)
+        return mapOf(
+            "status" to "ok",
+            "ssid" to cleanSsid,
+            "passphrase" to passphrase,
+            "band" to band
+        )
     }
 
     private fun stopHotspot() {
@@ -273,9 +332,9 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
     fun dispose() {
         stopHotspot()
         disconnectHotspot()
-        answerStart(null)
+        answerStart(mapOf("status" to "stopped"))
         answerConnect(false)
-        permissionReply?.success(null)
+        permissionReply?.success(mapOf("status" to "denied"))
         permissionReply = null
     }
 

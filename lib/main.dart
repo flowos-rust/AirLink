@@ -686,6 +686,60 @@ class _AirLinkHomeState extends State<AirLinkHome> {
       ),
     ],
   );
+
+  /// Hotspot state is always visible on Receive, with the button
+  /// that (re)triggers the permission request. Nothing silent.
+  Widget hotspotCard() {
+    final state = c.hotspotState;
+    final (icon, label) = switch (state) {
+      HotspotState.ready => (
+        Icons.wifi_tethering,
+        tr(
+          'Hotspot ready${c.hotspotInfo?.band == null ? '' : ' · ${c.hotspotInfo!.band}'} · ${c.hotspotInfo?.ssid ?? ''}',
+          'نقطة الاتصال جاهزة${c.hotspotInfo?.band == null ? '' : ' · ${c.hotspotInfo!.band}'} · ${c.hotspotInfo?.ssid ?? ''}',
+        ),
+      ),
+      HotspotState.starting => (
+        Icons.wifi_tethering,
+        tr('Creating hotspot…', 'جارٍ إنشاء نقطة الاتصال…'),
+      ),
+      HotspotState.failed => (
+        Icons.wifi_off,
+        c.hotspotFailure ?? tr('Hotspot failed.', 'فشل إنشاء نقطة الاتصال.'),
+      ),
+      HotspotState.idle => (
+        Icons.wifi_tethering,
+        tr(
+          'Hotspot not created yet. AirLink needs the nearby-devices permission to create it.',
+          'نقطة الاتصال لسا ما انعملت. AirLink بده صلاحية الأجهزة القريبة حتى ينشئها.',
+        ),
+      ),
+    };
+    return card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          badge(icon, label),
+          if (state != HotspotState.ready) ...[
+            const SizedBox(height: 14),
+            FilledButton.icon(
+              onPressed: state == HotspotState.starting
+                  ? null
+                  : () => unawaited(c.ensureHotspot()),
+              icon: const AirIcon(Icons.wifi_tethering),
+              label: Text(
+                tr(
+                  'Create hotspot (asks permission)',
+                  'إنشاء نقطة الاتصال (بيطلب الصلاحية)',
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget receive() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -696,7 +750,10 @@ class _AirLinkHomeState extends State<AirLinkHome> {
           'المرسِل يحدد الملفات ثم يمسح هاد الرمز. AirLink بينشئ نقطة اتصال هون والمرسِل بيتصل عليها لحاله، والمسح بيبدأ الإرسال فوراً.',
         ),
       ),
-      if (c.needsNetworkHelp) networkHelp(),
+      hotspotCard(),
+      const SizedBox(height: 16),
+      if (c.needsNetworkHelp && c.hotspotState == HotspotState.failed)
+        networkHelp(),
       if (c.server == null)
         FilledButton.icon(
           onPressed: c.starting || !c.ready ? null : c.host,
@@ -709,7 +766,23 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             children: [
               badge(Icons.lock_outline, tr('TLS ENCRYPTED', 'اتصال مشفّر')),
               const SizedBox(height: 24),
-              ReceiverQr(data: c.pairingQr),
+              if (c.hotspotState == HotspotState.starting)
+                Column(
+                  children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 14),
+                    Text(
+                      tr(
+                        'Creating the hotspot first, so the QR carries it. Do not scan yet.',
+                        'عم أنشئ نقطة الاتصال أولاً حتى يكون رمز QR شاملها. لا تمسح بعد.',
+                      ),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: muted, height: 1.6),
+                    ),
+                  ],
+                )
+              else
+                ReceiverQr(data: c.pairingQr),
               const SizedBox(height: 18),
               Text(
                 tr('The sender scans this code', 'المرسِل يمسح هذا الرمز'),
@@ -1844,8 +1917,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
       const SizedBox(height: 22),
       Text(
         tr(
-          'AirLink 1.2.3\nNo VIP. No accounts. Files transfer locally. Ads and optional diagnostics/updates use internet.\nKeep both apps open. Background operation depends on your OS. Verification temporarily needs twice the file size. The receive allowance for unfinished transfers is set above.',
-          'AirLink 1.2.3\nدون VIP أو حسابات. نقل الملفات محلي؛ الإعلانات والإحصائيات والتحديثات الاختيارية تستخدم الإنترنت.\nأبقِ التطبيقين مفتوحين. العمل في الخلفية يعتمد على النظام. يتطلب التحقق مؤقتًا ضعف حجم الملف. حد الحجوزات غير المكتملة مضبوط أعلاه.',
+          'AirLink $appVersion\nNo VIP. No accounts. Files transfer locally. Ads and optional diagnostics/updates use internet.\nKeep both apps open. Background operation depends on your OS. Chunks land directly in the final file, so receipt needs the file size once. The receive allowance for unfinished transfers is set above.',
+          'AirLink $appVersion\nدون VIP أو حسابات. نقل الملفات محلي؛ الإعلانات والإحصائيات والتحديثات الاختيارية تستخدم الإنترنت.\nأبقِ التطبيقين مفتوحين. العمل في الخلفية يعتمد على النظام. القطع تنزل مباشرة بمكانها بالملف، فالاستقبال بده حجم الملف مرة وحدة. حد الحجوزات غير المكتملة مضبوط أعلاه.',
         ),
         style: const TextStyle(color: muted, height: 1.8),
       ),
@@ -1898,9 +1971,9 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'AirLink',
+                      'AirLink $appVersion',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

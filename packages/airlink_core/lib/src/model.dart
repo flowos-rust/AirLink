@@ -2,7 +2,12 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:crypto/crypto.dart';
 
-const chunkSize = 2 * 1024 * 1024;
+/// Chunk size for new offers. 8 MiB quarters the per-chunk HTTP/TLS
+/// request count of the old 2 MiB chunks; each offer carries its own
+/// size on the wire so partials started by older builds (2 MiB) resume
+/// with their original chunking instead of corrupting offsets.
+const chunkSize = 8 * 1024 * 1024;
+const legacyChunkSize = 2 * 1024 * 1024;
 const maxFileSize = 1024 * 1024 * 1024 * 1024; // 1 TiB; disk quota applies too.
 String randomToken([int bytes = 32]) => base64Url
     .encode(List<int>.generate(bytes, (_) => Random.secure().nextInt(256)))
@@ -50,6 +55,7 @@ class FileOffer {
     required this.size,
     required this.digest,
     String? id,
+    this.chunkSizeBytes = chunkSize,
   }) : _id = id {
     _validate(name, size, digest, id, explicitId: false);
   }
@@ -63,6 +69,7 @@ class FileOffer {
     required this.size,
     required this.digest,
     required String? id,
+    this.chunkSizeBytes = chunkSize,
   }) : _id = id {
     _validate(name, size, digest, id, explicitId: true);
   }
@@ -95,6 +102,10 @@ class FileOffer {
   final int size;
   final String digest;
   final String? _id;
+
+  /// Bytes per chunk for this offer; carried on the wire and in the
+  /// stored manifest so resume always uses the original chunking.
+  final int chunkSizeBytes;
   bool get digestKnown => digest.isNotEmpty;
   String get id =>
       _id ?? sha256.convert(utf8.encode('$name\n$size\n$digest')).toString();
@@ -105,14 +116,25 @@ class FileOffer {
   /// moved under the random id.
   FileOffer withDigest(String value, {bool contentAddressed = false}) =>
       contentAddressed
-      ? FileOffer(name: name, size: size, digest: value)
-      : FileOffer._trusted(name: name, size: size, digest: value, id: _id);
-  int get chunks => (size / chunkSize).ceil();
+      ? FileOffer(
+          name: name,
+          size: size,
+          digest: value,
+          chunkSizeBytes: chunkSizeBytes,
+        )
+      : FileOffer._trusted(
+          name: name,
+          size: size,
+          digest: value,
+          id: _id,
+          chunkSizeBytes: chunkSizeBytes,
+        );
+  int get chunks => (size / chunkSizeBytes).ceil();
   int lengthOf(int index) {
     if (index < 0 || index >= chunks) {
       throw RangeError('Invalid chunk index');
     }
-    return min(chunkSize, size - index * chunkSize);
+    return min(chunkSizeBytes, size - index * chunkSizeBytes);
   }
 
   Map<String, dynamic> toJson() => {
@@ -120,7 +142,7 @@ class FileOffer {
     'name': name,
     'size': size,
     'sha256': digest,
-    'chunkSize': chunkSize,
+    'chunkSize': chunkSizeBytes,
   };
   factory FileOffer.fromJson(Map<String, dynamic> j) => FileOffer(
     name: j['name'] as String,
@@ -129,6 +151,12 @@ class FileOffer {
     // Preserve an explicit (pending-digest) id across the wire and in
     // stored resume queues; content-addressed ids recompute identically.
     id: j['id'] as String?,
+    // Offers from older builds carry their 2 MiB chunking; anything
+    // implausible falls back to it rather than trusting the wire.
+    chunkSizeBytes: switch (j['chunkSize']) {
+      final int v when v >= 256 * 1024 && v <= 64 * 1024 * 1024 => v,
+      _ => legacyChunkSize,
+    },
   );
 
   /// Receiver-side partial metadata: the digest may have landed
@@ -145,6 +173,10 @@ class FileOffer {
         size: j['size'] as int,
         digest: '',
         id: j['id'] as String?,
+        chunkSizeBytes: switch (j['chunkSize']) {
+          final int v when v >= 256 * 1024 && v <= 64 * 1024 * 1024 => v,
+          _ => legacyChunkSize,
+        },
       );
       return digest.isEmpty ? pending : pending.withDigest(digest);
     }
@@ -170,10 +202,10 @@ class TransferProgress {
 
 /// Additive increase / multiplicative decrease, capped to bound RAM and sockets.
 class AdaptiveWindow {
-  // Start gently: six parallel TLS uploads of 2 MiB chunks saturate a
-  // phone Wi-Fi radio and storage, so every chunk crawls and the whole
-  // transfer times out. Two workers ramp up only while throughput grows.
-  int workers = 2;
+  // Start at the global chunk budget: with 8 MiB chunks the ramp-up
+  // sampling only wasted the first seconds at half speed. Failures
+  // still halve the window at once.
+  int workers = 4;
   double _previous = 0;
   void sample(double bytesPerSecond, {bool failed = false}) {
     if (failed) {

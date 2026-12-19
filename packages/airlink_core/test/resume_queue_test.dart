@@ -355,7 +355,7 @@ void main() {
       );
       expect(() => TransferStore(temp, quota: 0), throwsArgumentError);
 
-      final store = TransferStore(Directory('${temp.path}/quota'), quota: 19);
+      final store = TransferStore(Directory('${temp.path}/quota'), quota: 9);
       await store.initialize();
       final offer = FileOffer(name: 'space.bin', size: 10, digest: '1' * 64);
       await expectLater(

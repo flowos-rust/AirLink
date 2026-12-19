@@ -15,6 +15,13 @@ import 'hotspot.dart';
 import 'local_data.dart';
 import 'transfer_foreground.dart';
 
+/// Visible build stamp, shown on Home/Receive/Settings so both
+/// devices can confirm they run the same new build. Keep in step
+/// with pubspec.yaml version.
+const appVersion = '1.3.0';
+
+enum HotspotState { idle, starting, ready, failed }
+
 class AirLinkController extends ChangeNotifier {
   AirLinkController({TransferForeground? foreground})
     : foreground = foreground ?? TransferForeground();
@@ -65,8 +72,11 @@ class AirLinkController extends ChangeNotifier {
   /// Receiver hotspot created for pairing, when Android allowed it.
   /// Its credentials ride in the QR; null means shared-Wi-Fi pairing.
   HotspotInfo? hotspotInfo;
-  bool hotspotFailed = false;
-  bool _hotspotStarting = false;
+  HotspotState hotspotState = HotspotState.idle;
+
+  /// Exact Arabic reason the hotspot could not start, when failed.
+  String? hotspotFailure;
+  bool get hotspotFailed => hotspotState == HotspotState.failed;
 
   /// Sender side: this device joined the receiver's hotspot and the
   /// process is bound to it. Released after a completed transfer or
@@ -143,6 +153,12 @@ class AirLinkController extends ChangeNotifier {
       return tr(
         'The receiver certificate does not match the QR. Refresh the QR on the receiver and scan again.',
         'شهادة المستقبِل لا تطابق الرمز. جدّد رمز QR على المستقبِل وامسحه مجددًا.',
+      );
+    }
+    if (text.contains('qr token mismatch') || text.contains('qr expired')) {
+      return tr(
+        'This QR is stale. Refresh the QR on the receiver and scan the fresh one; no approval is needed.',
+        'هاد الرمز قديم. جدّد رمز QR على المستقبِل وامسح الرمز الجديد، وما في موافقة.',
       );
     }
     if (text.contains('expired code') || text.contains('incorrect')) {
@@ -225,8 +241,15 @@ class AirLinkController extends ChangeNotifier {
       );
     }
     notifyListeners();
-    if (value == 2 && server != null) {
-      unawaited(ensureHotspot());
+    if (value == 2) {
+      // Entering Receive always drives the hotspot, even when the
+      // server is still starting: before, tapping Receive before
+      // host() finished meant the permission was never requested.
+      unawaited(
+        host().then((_) {
+          if (tab == 2) unawaited(ensureHotspot());
+        }),
+      );
       unawaited(refreshQr(rotate: false));
     }
     if (value != 2) unawaited(_stopHotspotIfIdle());
@@ -259,52 +282,42 @@ class AirLinkController extends ChangeNotifier {
   /// with the guidance card explaining exactly that.
   Future<void> ensureHotspot() async {
     if (!Hotspot.supported ||
-        server == null ||
         hotspotInfo != null ||
-        _hotspotStarting) {
+        hotspotState == HotspotState.starting) {
       return;
     }
-    _hotspotStarting = true;
+    hotspotState = HotspotState.starting;
+    hotspotFailure = null;
     status(
       tr(
         'Creating a hotspot for the sender… allow the nearby-devices permission so AirLink can create it.',
         'جارٍ إنشاء نقطة اتصال للمرسِل… اسمح بصلاحية الأجهزة القريبة حتى يقدر AirLink ينشئها.',
       ),
     );
-    try {
-      final info = await Hotspot.start();
-      if (info == null) {
-        hotspotFailed = true;
-        needsNetworkHelp = true;
-        status(
-          tr(
-            'Could not create a hotspot. The sender can still join the same Wi-Fi, or turn on this device hotspot manually, then scan the QR.',
-            'ما قدرت أنشئ نقطة اتصال. المرسِل بيقدر يوصل على نفس شبكة Wi-Fi، أو شغّل نقطة اتصال هاد الجهاز يدوياً، وبعدين يمسح رمز QR.',
-          ),
-        );
-        return;
-      }
-      hotspotInfo = info;
-      hotspotFailed = false;
-      needsNetworkHelp = false;
-      // The hotspot interface address appears a moment after start;
-      // refresh until the QR carries a reachable address, not only
-      // loopback.
-      for (var attempt = 0; attempt < 4; attempt++) {
-        await Future<void>.delayed(const Duration(milliseconds: 700));
-        await refreshQr(rotate: false);
-        if (addresses.any((a) => a != '127.0.0.1')) break;
-      }
-      status(
-        tr(
-          'Hotspot ready. The sender scans the QR and connects by itself.',
-          'نقطة الاتصال جاهزة. المرسِل يمسح رمز QR وبيتصل لحاله.',
-        ),
-      );
-    } finally {
-      _hotspotStarting = false;
+    final result = await Hotspot.start();
+    if (!result.ok) {
+      hotspotState = HotspotState.failed;
+      hotspotFailure = hotspotFailureArabic(result.failure, result.reason);
+      needsNetworkHelp = true;
+      status(hotspotFailure!);
       notifyListeners();
+      return;
     }
+    hotspotInfo = result.info;
+    hotspotState = HotspotState.ready;
+    needsNetworkHelp = false;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await refreshQr(rotate: false);
+      if (addresses.any((a) => a != '127.0.0.1')) break;
+    }
+    status(
+      tr(
+        'Hotspot ready${result.info!.band == null ? '' : ' (${result.info!.band})'}. The sender scans the QR and connects by itself.',
+        'نقطة الاتصال جاهزة${result.info!.band == null ? '' : ' (${result.info!.band})'}. المرسِل يمسح رمز QR وبيتصل لحاله.',
+      ),
+    );
+    notifyListeners();
   }
 
   /// Stops the receiver hotspot when it is no longer needed: leaving
@@ -319,6 +332,7 @@ class AirLinkController extends ChangeNotifier {
       return;
     }
     hotspotInfo = null;
+    hotspotState = HotspotState.idle;
     await Hotspot.stop();
     notifyListeners();
   }
@@ -352,7 +366,7 @@ class AirLinkController extends ChangeNotifier {
 
   /// Selection is instant: every file is listed and sendable at
   /// once with a pending digest, and hashing runs in the background
-  /// (two at a time) while the user scans. Nothing waits for a
+  /// (one at a time, so hashing never fights the transfer for IO) Nothing waits for a
   /// full-file hash before the first chunk can move; an upload that
   /// starts early awaits the same future only at finish.
   Future<void> _shareAll(List<(File, String)> files) async {
@@ -407,7 +421,7 @@ class AirLinkController extends ChangeNotifier {
     }
 
     unawaited(
-      Future.wait([for (var i = 0; i < 2 && i < added.length; i++) worker()]),
+      Future.wait([for (var i = 0; i < 1 && i < added.length; i++) worker()]),
     );
   }
 
@@ -418,49 +432,112 @@ class AirLinkController extends ChangeNotifier {
   /// because the catalog round trip only delays the first chunk.
   Future<void> connectQr(String payload, {bool fetchCatalog = true}) async {
     final qr = PairingQr.parse(payload, checkExpiry: false);
-    status(tr('Connecting…', 'جارٍ الاتصال…'));
+    status(tr('Connecting and starting…', 'جارٍ الاتصال والبدء…'));
+    final candidates = <String>{
+      ...qr.addresses,
+      if (qr.hasHotspot) ...['192.168.43.1', '192.168.49.1'],
+    };
+    // Already on a shared network? Pair at once and never trigger
+    // Android's hotspot-join dialog. Candidates race in parallel
+    // with a short cap instead of each eating a full timeout in
+    // sequence, which was most of the "slow to start" wait.
+    if (await _raceCandidates(
+      qr,
+      candidates,
+      fetchCatalog,
+      cap: const Duration(seconds: 3),
+    )) {
+      return;
+    }
     if (qr.hasHotspot && Hotspot.supported) {
       status(
         tr(
-          'Joining the receiver hotspot… approve the system dialog if it appears.',
-          'جارٍ الاتصال بنقطة اتصال المستقبِل… وافق على نافذة النظام إذا ظهرت.',
+          'Joining the receiver hotspot. Android itself may show one system dialog to join it; that is the only approval in the whole flow.',
+          'جارٍ الاتصال بنقطة اتصال المستقبِل. أندرويد نفسه ممكن يظهر نافذة نظام واحدة للاتصال فيها، وهاي الموافقة الوحيدة بكل العملية.',
         ),
       );
       _joinedHotspot = await Hotspot.connect(
         HotspotInfo(qr.hotspotSsid!, qr.hotspotPassphrase),
       );
-      if (!_joinedHotspot) {
-        status(
-          tr(
-            'Could not join the hotspot automatically. Trying the current network…',
-            'ما قدرت أوصل لنقطة الاتصال تلقائياً. عم أجرّب الشبكة الحالية…',
-          ),
-        );
+      if (_joinedHotspot &&
+          await _raceCandidates(
+            qr,
+            candidates,
+            fetchCatalog,
+            cap: const Duration(seconds: 6),
+          )) {
+        return;
       }
+      status(
+        tr(
+          'Could not join the hotspot automatically. Trying the current network…',
+          'ما قدرت أوصل لنقطة الاتصال تلقائياً. عم أجرّب الشبكة الحالية…',
+        ),
+      );
     }
-    final candidates = <String>{
-      ...qr.addresses,
-      // Usual local-only hotspot gateways, in case the receiver QR
-      // was rendered before its hotspot interface address appeared.
-      if (qr.hasHotspot) ...['192.168.43.1', '192.168.49.1'],
-    };
+    if (await _raceCandidates(
+      qr,
+      candidates,
+      fetchCatalog,
+      cap: const Duration(seconds: 6),
+    )) {
+      return;
+    }
+    throw const SocketException('Receiver is unreachable');
+  }
+
+  /// Pairs against every candidate address at once; first success
+  /// wins and losers are closed. False when none answered in [cap].
+  Future<bool> _raceCandidates(
+    PairingQr qr,
+    Set<String> candidates,
+    bool fetchCatalog, {
+    required Duration cap,
+  }) async {
+    if (candidates.isEmpty || busy) return false;
+    busy = true;
+    notifyListeners();
+    final winner = Completer<bool>();
+    var remaining = candidates.length;
     Object? failure;
     for (final address in candidates) {
-      try {
-        await connect(
-          qr.peer(address).full,
-          '',
-          qrToken: qr.secret,
-          fetchCatalog: fetchCatalog,
-        );
-        return;
-      } on SocketException catch (e) {
-        failure = e;
-      } on TimeoutException catch (e) {
-        failure = e;
-      }
+      () async {
+        final next = AirLinkClient(qr.peer(address));
+        try {
+          final name = await next.pairQr(qr.secret).timeout(cap);
+          final catalog = fetchCatalog ? await next.files() : remoteFiles;
+          if (winner.isCompleted) {
+            next.close();
+            return;
+          }
+          client?.close();
+          client = next;
+          peerName = name;
+          remoteFiles = catalog;
+          unawaited(AppServices.instance.event('pairing_completed'));
+          status(tr('Connected to $name', 'متصل بـ $name'));
+          winner.complete(true);
+        } catch (e) {
+          next.close();
+          failure ??= e;
+          if (--remaining == 0 && !winner.isCompleted) {
+            winner.complete(false);
+          }
+        }
+      }();
     }
-    throw failure ?? const SocketException('Receiver is unreachable');
+    final ok = await winner.future;
+    busy = false;
+    notifyListeners();
+    if (!ok &&
+        failure != null &&
+        failure is! SocketException &&
+        failure is! TimeoutException) {
+      // A reachable receiver that refused (stale QR) must say so at
+      // once, not hide behind a generic unreachable after retries.
+      throw failure!;
+    }
+    return ok;
   }
 
   Future<void> addMediaFiles(List<(File, String)> files) async {
@@ -671,7 +748,7 @@ class AirLinkController extends ChangeNotifier {
           }
           if (value.status == IncomingBatchStatus.receiving) {
             _incomingRefresh ??= Timer.periodic(
-              const Duration(milliseconds: 250),
+              const Duration(milliseconds: 500),
               (_) {
                 if (incoming == null ||
                     incoming!.status != IncomingBatchStatus.receiving) {
@@ -735,8 +812,8 @@ class AirLinkController extends ChangeNotifier {
           ),
         );
       }
-      await discover();
       if (tab == 2) unawaited(ensureHotspot());
+      unawaited(discover());
     } catch (e) {
       status(describeError(e));
     } finally {
@@ -931,19 +1008,21 @@ class AirLinkController extends ChangeNotifier {
       // The person just started this on screen, which is both the lawful
       // moment to start a foreground service and the only moment Android
       // 13+ is asked about notifications. A refusal changes nothing here.
-      await foreground.show(
-        _outgoingNotice(
-          sending: sending,
-          name: downloads?.firstOrNull?.name ?? '',
-          done: 0,
-          total: queueTotal,
+      // Never ask for notification permission in the send path and
+      // never wait on the foreground service: the first byte moves
+      // now, the notification catches up beside it.
+      unawaited(
+        foreground.show(
+          _outgoingNotice(
+            sending: sending,
+            name: downloads?.firstOrNull?.name ?? '',
+            done: 0,
+            total: queueTotal,
+          ),
+          onAction: pause,
         ),
-        onAction: pause,
-        requestNotificationPermission: true,
       );
-      try {
-        await WakelockPlus.enable();
-      } catch (_) {}
+      unawaited(WakelockPlus.enable().catchError((_) {}));
       // Several files move at once under one global chunk budget in
       // the client; progress is per file in [fileProgress] and the
       // aggregate bar/notification sums them honestly.
@@ -1062,8 +1141,10 @@ class AirLinkController extends ChangeNotifier {
           }
         });
       } else {
-        final queue =
-            resumed ?? (await _queueForUploads(queueFiles, activeClient));
+        final queueFuture = resumed != null
+            ? Future<ResumeQueue?>.value(resumed)
+            : _queueForUploads(queueFiles, activeClient);
+        final queue = await queueFuture;
         final pending = _pendingIds(queue);
         final toSend = pending == null
             ? queueFiles
