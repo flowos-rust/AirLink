@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -33,12 +34,44 @@ void main() {
   });
   test('adaptive window is bounded and backs off on failure', () {
     final w = AdaptiveWindow();
+    expect(w.workers, 2, reason: 'starts gently on phone Wi-Fi');
     for (var i = 1; i < 40; i++) {
       w.sample(i * 100);
-      expect(w.workers, inInclusiveRange(1, 6));
+      expect(w.workers, inInclusiveRange(1, 4));
     }
     w.sample(0, failed: true);
-    expect(w.workers, lessThanOrEqualTo(3));
+    expect(w.workers, lessThanOrEqualTo(2));
+  });
+  test('chunk retries only for transient failures', () {
+    expect(
+      isRetryableTransferError(
+        AirLinkHttpException('Chunk already in flight', 400),
+      ),
+      isTrue,
+    );
+    expect(
+      isRetryableTransferError(AirLinkHttpException('Receiver busy', 429)),
+      isTrue,
+    );
+    expect(
+      isRetryableTransferError(
+        AirLinkHttpException('Transfer interrupted. Retry to resume.', 500),
+      ),
+      isTrue,
+    );
+    expect(isRetryableTransferError(const SocketException('reset')), isTrue);
+    expect(isRetryableTransferError(TimeoutException('slow')), isTrue);
+    expect(
+      isRetryableTransferError(AirLinkHttpException('Pair first', 401)),
+      isFalse,
+    );
+    expect(
+      isRetryableTransferError(
+        AirLinkHttpException('Storage unavailable', 507),
+      ),
+      isFalse,
+    );
+    expect(isRetryableTransferError(TransferCancelled()), isFalse);
   });
   test(
     'storage quota and actual free space are enforced before receipt',
@@ -279,4 +312,134 @@ void main() {
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );
+
+  test(
+    'QR pairing needs no receiver approval; browser code still does',
+    () async {
+      final server = AirLinkServer(
+        identity: identity,
+        store: TransferStore(Directory('${temp.path}/no-approval')),
+        name: 'Receiver',
+        approvePair: (_) async => false,
+      );
+      await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+      final client = AirLinkClient(
+        PeerLink(
+          Uri.parse('https://127.0.0.1:${server.port}'),
+          identity.fingerprint,
+        ),
+      );
+      addTearDown(() async {
+        client.close();
+        await server.close();
+      });
+      // Scanning the fresh QR is the consent.
+      expect(await client.pairQr(server.qrSecret), 'Receiver');
+      // A typed code can come from anyone who saw it: still gated.
+      await expectLater(
+        client.pair(server.code),
+        throwsA(isA<HttpException>()),
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 1)),
+  );
+
+  test(
+    'deferred digest: chunks move before hashing finishes, finish verifies',
+    () async {
+      final events = <IncomingTransfer>[];
+      final server = AirLinkServer(
+        identity: identity,
+        store: TransferStore(Directory('${temp.path}/deferred')),
+        name: 'Receiver',
+        approvePair: (_) async => false,
+        onIncoming: events.add,
+      );
+      await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+      final client = AirLinkClient(
+        PeerLink(
+          Uri.parse('https://127.0.0.1:${server.port}'),
+          identity.fingerprint,
+        ),
+      );
+      addTearDown(() async {
+        client.close();
+        await server.close();
+      });
+      await client.pairQr(server.qrSecret);
+      final bytes = List<int>.generate(300000, (i) => i % 251);
+      final source = File('${temp.path}/deferred.bin');
+      await source.writeAsBytes(bytes);
+      final offer = FileOffer(
+        name: 'deferred.bin',
+        size: bytes.length,
+        digest: '',
+        id: randomOfferId(),
+      );
+      await client.announceUploads([offer], 'Sender');
+      final digest = Completer<String>();
+      final upload = client.upload(source, offer, digestFuture: digest.future);
+      // Bytes arrive while the digest is still unknown.
+      for (var i = 0; i < 100; i++) {
+        if (events.isNotEmpty && events.last.done == bytes.length) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(events.last.done, bytes.length);
+      expect(events.last.completed, 0);
+      digest.complete(sha256.convert(bytes).toString());
+      await upload;
+      expect(events.last.completed, 1);
+      expect(
+        await File('${temp.path}/deferred/deferred.bin').readAsBytes(),
+        bytes,
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 1)),
+  );
+
+  test('three files upload concurrently under one chunk budget', () async {
+    final server = AirLinkServer(
+      identity: identity,
+      store: TransferStore(Directory('${temp.path}/concurrent')),
+      name: 'Receiver',
+      approvePair: (_) async => false,
+    );
+    await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+    final client = AirLinkClient(
+      PeerLink(
+        Uri.parse('https://127.0.0.1:${server.port}'),
+        identity.fingerprint,
+      ),
+    );
+    addTearDown(() async {
+      client.close();
+      await server.close();
+    });
+    await client.pairQr(server.qrSecret);
+    final offers = <FileOffer>[];
+    final sources = <File>[];
+    for (var f = 0; f < 3; f++) {
+      final bytes = List<int>.generate(2500000, (i) => (i + f) % 253);
+      final source = File('${temp.path}/concurrent-$f.bin');
+      await source.writeAsBytes(bytes);
+      sources.add(source);
+      offers.add(
+        FileOffer(
+          name: 'concurrent-$f.bin',
+          size: bytes.length,
+          digest: sha256.convert(bytes).toString(),
+        ),
+      );
+    }
+    await client.announceUploads(offers, 'Sender');
+    await Future.wait([
+      for (var f = 0; f < 3; f++) client.upload(sources[f], offers[f]),
+    ]);
+    for (var f = 0; f < 3; f++) {
+      expect(
+        await File('${temp.path}/concurrent/concurrent-$f.bin').length(),
+        2500000,
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

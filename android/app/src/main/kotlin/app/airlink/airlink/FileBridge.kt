@@ -3,6 +3,7 @@ package app.airlink.airlink
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
@@ -29,6 +30,7 @@ class FileBridge(private val activity: Activity, messenger: BinaryMessenger) {
                     if (path == null) result.success(null) else sha256(path, result)
                 }
                 "share" -> result.success(path?.let { share(it) } ?: false)
+                "openHotspotSettings" -> result.success(openHotspotSettings())
                 else -> result.notImplemented()
             }
         }
@@ -109,4 +111,25 @@ class FileBridge(private val activity: Activity, messenger: BinaryMessenger) {
             false
         }
     }
+
+    /**
+     * AirLink cannot create a hotspot itself without location/nearby
+     * permissions and OEM-specific behaviour, so it opens the system
+     * tethering screen and lets the user switch the hotspot on there.
+     * Falls back to Wi-Fi settings where the tether screen is absent.
+     */
+    private fun openHotspotSettings(): Boolean {
+        for (action in listOf("android.settings.TETHER_SETTINGS", Settings.ACTION_WIFI_SETTINGS)) {
+            try {
+                activity.startActivity(Intent(action))
+                return true
+            } catch (_: ActivityNotFoundException) {
+                // Try the next screen.
+            } catch (_: SecurityException) {
+                // Try the next screen.
+            }
+        }
+        return false
+    }
+
 }

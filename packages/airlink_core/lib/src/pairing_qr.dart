@@ -11,11 +11,24 @@ class PairingQr {
     required this.fingerprint,
     required this.secret,
     required this.expires,
+    this.hotspotSsid,
+    this.hotspotPassphrase,
   });
   final List<String> addresses;
   final int port;
   final String fingerprint, secret;
   final DateTime expires;
+
+  /// When the receiver created a local-only hotspot for this pairing,
+  /// its credentials ride in the QR so the scanning device can join
+  /// that network by itself instead of the user hunting through Wi-Fi
+  /// settings. Null on a shared Wi-Fi pairing. The QR already carries
+  /// the pairing secret, so this adds no new exposure class: whoever
+  /// can see the QR can join the temporary hotspot, which dies with
+  /// receive mode.
+  final String? hotspotSsid;
+  final String? hotspotPassphrase;
+  bool get hasHotspot => hotspotSsid != null && hotspotSsid!.isNotEmpty;
 
   String encode() => Uri(
     scheme: 'airlink',
@@ -31,6 +44,9 @@ class PairingQr {
                 'pin': fingerprint,
                 'secret': secret,
                 'expires': expires.millisecondsSinceEpoch,
+                if (hasHotspot) 'hs': hotspotSsid,
+                if (hasHotspot && hotspotPassphrase != null)
+                  'hp': hotspotPassphrase,
               }),
             ),
           )
@@ -71,6 +87,8 @@ class PairingQr {
         fingerprint: data['pin'] as String,
         secret: data['secret'] as String,
         expires: DateTime.fromMillisecondsSinceEpoch(data['expires'] as int),
+        hotspotSsid: data['hs'] as String?,
+        hotspotPassphrase: data['hp'] as String?,
       );
       final clock = now ?? DateTime.now();
       if (checkExpiry && result.expires.isBefore(clock)) {
@@ -84,7 +102,13 @@ class PairingQr {
           result.addresses.length > 16 ||
           !RegExp(r'^[a-f0-9]{64}$').hasMatch(result.fingerprint) ||
           !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(result.secret) ||
-          result.addresses.any((value) => !isLocalAddress(value))) {
+          result.addresses.any((value) => !isLocalAddress(value)) ||
+          (result.hotspotSsid != null &&
+              (result.hotspotSsid!.isEmpty ||
+                  result.hotspotSsid!.length > 32)) ||
+          (result.hotspotPassphrase != null &&
+              (result.hotspotPassphrase!.length < 8 ||
+                  result.hotspotPassphrase!.length > 63))) {
         throw const FormatException('Invalid AirLink receiver QR');
       }
       return result;

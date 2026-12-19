@@ -77,7 +77,10 @@ class AirLinkClient {
     // including certificates that would otherwise be trusted by the OS.
     _http = HttpClient(context: SecurityContext(withTrustedRoots: false))
       ..connectionTimeout = const Duration(seconds: 10)
-      ..maxConnectionsPerHost = 6
+      // Headroom above the chunk window so control requests (status,
+      // finish) never queue behind chunk uploads for a connection.
+      ..maxConnectionsPerHost = 8
+      ..idleTimeout = const Duration(seconds: 90)
       ..badCertificateCallback = (cert, host, port) =>
           host == link.uri.host &&
           port == link.uri.port &&
@@ -87,24 +90,55 @@ class AirLinkClient {
   late final HttpClient _http;
   String? token;
   bool paused = false;
+
+  /// Global chunk budget across every file transferring at once.
+  /// Several files move concurrently, but the total number of chunk
+  /// uploads/downloads in flight stays bounded, so three files do
+  /// not become three times the sockets strangling the Wi-Fi radio.
+  static const maxConcurrentChunks = 4;
+  int _chunksInFlight = 0;
+  final List<Completer<void>> _chunkWaiters = [];
+
+  Future<T> _withChunkBudget<T>(Future<T> Function() body) async {
+    while (_chunksInFlight >= maxConcurrentChunks) {
+      final waiter = Completer<void>();
+      _chunkWaiters.add(waiter);
+      await waiter.future;
+    }
+    _chunksInFlight++;
+    try {
+      return await body();
+    } finally {
+      _chunksInFlight--;
+      if (_chunkWaiters.isNotEmpty) {
+        _chunkWaiters.removeAt(0).complete();
+      }
+    }
+  }
+
   void close() => _http.close(force: true);
   Uri _url(String path) => link.uri.resolve(path);
   Future<HttpClientRequest> _request(String method, String path) async {
     final request = await _http
         .openUrl(method, _url(path))
-        .timeout(const Duration(seconds: 12));
+        .timeout(const Duration(seconds: 20));
     request.followRedirects = false;
     if (token != null) request.headers.set('Authorization', 'Bearer $token');
     return request;
   }
 
-  Future<dynamic> json(String method, String path, [Object? body]) async {
+  Future<dynamic> json(
+    String method,
+    String path, [
+    Object? body,
+    Duration timeout = const Duration(seconds: 60),
+  ]) async {
     final r = await _request(method, path);
     if (body != null) {
       r.headers.contentType = ContentType.json;
       r.write(jsonEncode(body));
     }
-    return _jsonResponse(await r.close().timeout(const Duration(seconds: 60)));
+    return _jsonResponse(await r.close().timeout(timeout));
   }
 
   Future<dynamic> _jsonResponse(HttpClientResponse response) async {
@@ -118,8 +152,9 @@ class AirLinkClient {
     final text = utf8.decode(bytes);
     final value = jsonDecode(text);
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw HttpException(
+      throw AirLinkHttpException(
         value is Map ? '${value['error']}' : 'HTTP ${response.statusCode}',
+        response.statusCode,
       );
     }
     return value;
@@ -247,13 +282,20 @@ class AirLinkClient {
               for (var attempt = 0; ; attempt++) {
                 if (paused) throw TransferCancelled();
                 try {
-                  await transfer(i);
+                  await _withChunkBudget(() => transfer(i));
                   break;
-                } catch (_) {
+                } catch (e) {
                   failed = true;
-                  if (attempt >= 3 || paused) rethrow;
+                  // A hiccup on one chunk must not kill a multi-gigabyte
+                  // queue: retry transient failures with growing backoff
+                  // (the receiver may still be writing the previous try,
+                  // so quick retries only earn "already in flight").
+                  if (attempt >= 7 || paused || !isRetryableTransferError(e)) {
+                    rethrow;
+                  }
+                  final backoffMs = 500 * (1 << attempt);
                   await Future<void>.delayed(
-                    Duration(milliseconds: 300 * (1 << attempt)),
+                    Duration(milliseconds: backoffMs > 8000 ? 8000 : backoffMs),
                   );
                 }
               }
@@ -298,8 +340,19 @@ class AirLinkClient {
     File file,
     FileOffer offer, {
     void Function(TransferProgress)? onProgress,
+    Future<String>? digestFuture,
   }) async {
     paused = false;
+    // Hashing runs beside the chunks, never before them: the first
+    // byte moves as soon as pairing lands, and the digest is only
+    // needed at finish. A caller that started hashing at selection
+    // time passes that future so the file is read once, not twice.
+    final pendingDigest = offer.digestKnown
+        ? null
+        : (digestFuture ?? hashFile(file.path));
+    // A chunk failure must not turn the parallel digest into an
+    // unhandled async error; awaiting it later still throws.
+    pendingDigest?.then((_) {}, onError: (_) {});
     final state =
         await _withReceivePause(
               () => json('POST', '/v1/uploads', offer.toJson()),
@@ -315,16 +368,38 @@ class AirLinkClient {
       await _withReceivePause(() async {
         final r = await _request('PUT', '/v1/uploads/${offer.id}/$i');
         r.contentLength = offer.lengthOf(i);
+        // Stream unbuffered so a stalled socket pauses the file read and
+        // the idle timeout below can actually detect the stall instead
+        // of hanging forever with no progress.
+        r.bufferOutput = false;
         await r.addStream(
-          file.openRead(i * chunkSize, i * chunkSize + offer.lengthOf(i)),
+          file
+              .openRead(i * chunkSize, i * chunkSize + offer.lengthOf(i))
+              .timeout(const Duration(seconds: 45)),
         );
         await _jsonResponse(
-          await r.close().timeout(const Duration(seconds: 45)),
+          await r.close().timeout(const Duration(seconds: 120)),
         );
       });
     }, onProgress);
+    if (pendingDigest != null) {
+      final digest = await pendingDigest;
+      await _withReceivePause(
+        () =>
+            json('POST', '/v1/uploads/${offer.id}/digest', {'sha256': digest}),
+      );
+    }
     await _withReceivePause(
-      () => json('POST', '/v1/uploads/${offer.id}/finish'),
+      // Finishing assembles and SHA-256-verifies the whole file on the
+      // receiver; on a 460 MB video that legitimately takes far longer
+      // than a normal request. A 60 s cap here aborted finished files
+      // and every file queued behind them.
+      () => json(
+        'POST',
+        '/v1/uploads/${offer.id}/finish',
+        null,
+        const Duration(minutes: 15),
+      ),
     );
   }
 
@@ -335,11 +410,21 @@ class AirLinkClient {
   }) async {
     paused = false;
     await store.prepare(offer);
+    // Same deferred digest as uploads, fetched beside the chunks.
+    final pendingDigest = offer.digestKnown
+        ? null
+        : json(
+            'GET',
+            '/v1/files/${offer.id}/digest',
+          ).then((value) => (value as Map)['sha256'] as String);
+    // A chunk failure must not turn the parallel digest into an
+    // unhandled async error; awaiting it later still throws.
+    pendingDigest?.then((_) {}, onError: (_) {});
     await _run(offer, await store.completed(offer.id), (i) async {
       final r = await _request('GET', '/v1/files/${offer.id}');
       final start = i * chunkSize;
       r.headers.set('Range', 'bytes=$start-${start + offer.lengthOf(i) - 1}');
-      final response = await r.close().timeout(const Duration(seconds: 30));
+      final response = await r.close().timeout(const Duration(seconds: 60));
       if (response.statusCode != 206 ||
           response.headers.value('content-range') !=
               'bytes $start-${start + offer.lengthOf(i) - 1}/${offer.size}') {
@@ -349,9 +434,43 @@ class AirLinkClient {
       await store.writeChunk(
         offer.id,
         i,
-        response.timeout(const Duration(seconds: 30)),
+        response.timeout(const Duration(seconds: 60)),
       );
     }, onProgress);
+    if (pendingDigest != null) {
+      await store.setDigest(offer.id, await pendingDigest);
+    }
     return store.finish(offer.id);
   }
+}
+
+/// An HTTP error from the peer, keeping the status code so retry logic
+/// can tell a transient failure from a permanent refusal. The message
+/// stays exactly what the peer sent, for display mapping.
+class AirLinkHttpException extends HttpException {
+  AirLinkHttpException(super.message, this.statusCode);
+  final int statusCode;
+}
+
+/// Whether retrying the same chunk can plausibly succeed. Network
+/// drops, timeouts and receiver-busy answers are transient; pairing,
+/// permission, storage and integrity refusals are not, and retrying
+/// them only delays the real message.
+bool isRetryableTransferError(Object error) {
+  if (error is TransferCancelled) return false;
+  if (error is AirLinkHttpException) {
+    if (error.message.contains('already in flight') ||
+        error.message.contains('Receiver busy') ||
+        error.message.contains('Transfer interrupted')) {
+      return true;
+    }
+    // 507 is storage: retrying cannot free space on the receiver.
+    return error.statusCode == 408 ||
+        error.statusCode == 429 ||
+        (error.statusCode >= 500 && error.statusCode != 507);
+  }
+  return error is SocketException ||
+      error is TimeoutException ||
+      error is HttpException ||
+      error is HandshakeException;
 }

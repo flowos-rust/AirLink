@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'app_services.dart';
+import 'hotspot.dart';
 import 'local_data.dart';
 import 'transfer_foreground.dart';
 
@@ -48,7 +49,7 @@ class AirLinkController extends ChangeNotifier {
   /// Unfinished queues remembered across an app kill or restart, newest
   /// activity last. Metadata only: no QR secret, code or session token is
   /// ever stored, so an outgoing or download queue can move again only
-  /// after a fresh pairing with receiver approval, and an incoming queue
+  /// after a fresh QR pairing, and an incoming queue
   /// only when its sender re-pairs and re-announces it. See [resumeQueue],
   /// [resumeQueueWithQr] and [cancelResumeQueue].
   List<ResumeQueue> resumeQueues = [];
@@ -60,6 +61,25 @@ class AirLinkController extends ChangeNotifier {
   int get receiveQuotaBytes => settings.receiveQuotaBytes;
 
   bool busy = false, starting = false, ready = false;
+
+  /// Receiver hotspot created for pairing, when Android allowed it.
+  /// Its credentials ride in the QR; null means shared-Wi-Fi pairing.
+  HotspotInfo? hotspotInfo;
+  bool hotspotFailed = false;
+  bool _hotspotStarting = false;
+
+  /// Sender side: this device joined the receiver's hotspot and the
+  /// process is bound to it. Released after a completed transfer or
+  /// on disconnect so the phone returns to its normal network.
+  bool _joinedHotspot = false;
+
+  /// Per-file outgoing progress while several files move at once,
+  /// keyed by offer id. [progress] stays the aggregate for the bar.
+  final Map<String, TransferProgress> fileProgress = {};
+
+  /// Set when a connection failure suggests there is no shared local
+  /// network (no hotspot/Wi-Fi), so the UI can show hotspot guidance.
+  bool needsNetworkHelp = false;
   bool get arabic => settings.arabic;
   int tab = 0;
   String _message = '', peerName = '';
@@ -166,9 +186,10 @@ class AirLinkController extends ChangeNotifier {
     if (error is SocketException ||
         error is TimeoutException ||
         error is HttpException) {
+      needsNetworkHelp = true;
       return tr(
-        'Connection interrupted. Keep both devices on the same network and retry to resume.',
-        'انقطع الاتصال. أبقِ الجهازين على نفس الشبكة وأعد المحاولة للاستئناف.',
+        'Cannot reach the other device. AirLink needs a shared local network: turn on the hotspot on the receiver, connect this device to it (or join the same Wi-Fi), then retry to resume.',
+        'ما قدرت أوصل للجهاز التاني. AirLink بده شبكة محلية مشتركة: شغّل نقطة الاتصال (الهوت سبوت) على جهاز الاستقبال، وصّل هاد الجهاز عليها (أو على نفس شبكة Wi-Fi)، وبعدين أعد المحاولة للاستئناف.',
       );
     }
     return tr(
@@ -205,8 +226,10 @@ class AirLinkController extends ChangeNotifier {
     }
     notifyListeners();
     if (value == 2 && server != null) {
+      unawaited(ensureHotspot());
       unawaited(refreshQr(rotate: false));
     }
+    if (value != 2) unawaited(_stopHotspotIfIdle());
     if (value == 3) {
       unawaited(refreshReceivedFiles());
       unawaited(refreshResumeQueues());
@@ -224,7 +247,81 @@ class AirLinkController extends ChangeNotifier {
           fingerprint: server!.identity.fingerprint,
           secret: server!.qrSecret,
           expires: server!.codeExpires,
+          hotspotSsid: hotspotInfo?.ssid,
+          hotspotPassphrase: hotspotInfo?.passphrase,
         ).encode();
+
+  /// Creates the receiver hotspot so the sender needs no shared
+  /// Wi-Fi: Android asks for the nearby-devices (or older location)
+  /// permission, then the QR carries the hotspot credentials and the
+  /// scanning phone joins by itself. Failure is not fatal: pairing
+  /// falls back to a shared Wi-Fi or a manually enabled hotspot,
+  /// with the guidance card explaining exactly that.
+  Future<void> ensureHotspot() async {
+    if (!Hotspot.supported ||
+        server == null ||
+        hotspotInfo != null ||
+        _hotspotStarting) {
+      return;
+    }
+    _hotspotStarting = true;
+    status(
+      tr(
+        'Creating a hotspot for the sender… allow the nearby-devices permission so AirLink can create it.',
+        'جارٍ إنشاء نقطة اتصال للمرسِل… اسمح بصلاحية الأجهزة القريبة حتى يقدر AirLink ينشئها.',
+      ),
+    );
+    try {
+      final info = await Hotspot.start();
+      if (info == null) {
+        hotspotFailed = true;
+        needsNetworkHelp = true;
+        status(
+          tr(
+            'Could not create a hotspot. The sender can still join the same Wi-Fi, or turn on this device hotspot manually, then scan the QR.',
+            'ما قدرت أنشئ نقطة اتصال. المرسِل بيقدر يوصل على نفس شبكة Wi-Fi، أو شغّل نقطة اتصال هاد الجهاز يدوياً، وبعدين يمسح رمز QR.',
+          ),
+        );
+        return;
+      }
+      hotspotInfo = info;
+      hotspotFailed = false;
+      needsNetworkHelp = false;
+      // The hotspot interface address appears a moment after start;
+      // refresh until the QR carries a reachable address, not only
+      // loopback.
+      for (var attempt = 0; attempt < 4; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        await refreshQr(rotate: false);
+        if (addresses.any((a) => a != '127.0.0.1')) break;
+      }
+      status(
+        tr(
+          'Hotspot ready. The sender scans the QR and connects by itself.',
+          'نقطة الاتصال جاهزة. المرسِل يمسح رمز QR وبيتصل لحاله.',
+        ),
+      );
+    } finally {
+      _hotspotStarting = false;
+      notifyListeners();
+    }
+  }
+
+  /// Stops the receiver hotspot when it is no longer needed: leaving
+  /// receive mode with nothing incoming, or after a completed batch
+  /// while the user is elsewhere. An active or paused incoming
+  /// transfer keeps it, because the sender is connected through it.
+  Future<void> _stopHotspotIfIdle() async {
+    if (hotspotInfo == null || tab == 2) return;
+    final status = incoming?.status;
+    if (status == IncomingBatchStatus.receiving ||
+        status == IncomingBatchStatus.paused) {
+      return;
+    }
+    hotspotInfo = null;
+    await Hotspot.stop();
+    notifyListeners();
+  }
 
   Future<void> refreshQr({bool rotate = true}) async {
     final receiver = server;
@@ -242,6 +339,7 @@ class AirLinkController extends ChangeNotifier {
       if (!identical(receiver, server)) return;
       if (addresses.isEmpty) {
         addresses = ['127.0.0.1'];
+        needsNetworkHelp = true;
       }
       if (rotate || DateTime.now().isAfter(receiver.codeExpires)) {
         receiver.rotateCode();
@@ -252,33 +350,109 @@ class AirLinkController extends ChangeNotifier {
     }
   }
 
-  /// Hashes/prepares picked files three at a time instead of one after
-  /// another, so a queue of large files stops feeling like a hang before
-  /// the transfer can even start.
+  /// Selection is instant: every file is listed and sendable at
+  /// once with a pending digest, and hashing runs in the background
+  /// (two at a time) while the user scans. Nothing waits for a
+  /// full-file hash before the first chunk can move; an upload that
+  /// starts early awaits the same future only at finish.
   Future<void> _shareAll(List<(File, String)> files) async {
+    final added = <SharedFile>[];
+    for (final (file, name) in files) {
+      final item = SharedFile(
+        FileOffer(
+          name: name,
+          size: await file.length(),
+          digest: '',
+          id: randomOfferId(),
+        ),
+        file,
+      );
+      selected.removeWhere(
+        (f) => f.offer.name == name && f.offer.size == item.offer.size,
+      );
+      selected.add(item);
+      server!.shared[item.offer.id] = item;
+      added.add(item);
+    }
+    notifyListeners();
     var cursor = 0;
     Future<void> worker() async {
-      while (cursor < files.length) {
-        final (file, name) = files[cursor++];
-        status(tr('Preparing $name…', 'جارٍ تجهيز $name…'));
-        final item = await server!.share(file, relativeName: name);
-        selected.removeWhere((f) => f.offer.id == item.offer.id);
-        selected.add(item);
-        notifyListeners();
+      while (cursor < added.length) {
+        final item = added[cursor++];
+        final future = hashFile(item.file.path);
+        item.digestFuture = future;
+        try {
+          final digest = await future;
+          if (!item.sending) {
+            // Nothing moved yet: switch to the content-addressed id
+            // so resume reuses chunks from an earlier attempt.
+            server!.shared.remove(item.offer.id);
+            item.offer = item.offer.withDigest(digest, contentAddressed: true);
+            server!.shared[item.offer.id] = item;
+          } else {
+            item.offer = item.offer.withDigest(digest);
+            // Alias under the content-addressed id so downloads of
+            // the same file still resolve after the digest lands.
+            server!.shared[item.offer
+                    .withDigest(digest, contentAddressed: true)
+                    .id] =
+                item;
+          }
+          notifyListeners();
+        } catch (_) {
+          // The upload path hashes again and reports the real error.
+          item.digestFuture = null;
+        }
       }
     }
 
-    await Future.wait([
-      for (var i = 0; i < 3 && i < files.length; i++) worker(),
-    ]);
+    unawaited(
+      Future.wait([for (var i = 0; i < 2 && i < added.length; i++) worker()]),
+    );
   }
 
-  Future<void> connectQr(String payload) async {
+  /// Scan means go: join the receiver hotspot from the QR (Android
+  /// shows its one-time system connect dialog), pair with the QR
+  /// secret — no approval tap on the receiver — and return ready to
+  /// send. [fetchCatalog] is skipped when files are already selected,
+  /// because the catalog round trip only delays the first chunk.
+  Future<void> connectQr(String payload, {bool fetchCatalog = true}) async {
     final qr = PairingQr.parse(payload, checkExpiry: false);
+    status(tr('Connecting…', 'جارٍ الاتصال…'));
+    if (qr.hasHotspot && Hotspot.supported) {
+      status(
+        tr(
+          'Joining the receiver hotspot… approve the system dialog if it appears.',
+          'جارٍ الاتصال بنقطة اتصال المستقبِل… وافق على نافذة النظام إذا ظهرت.',
+        ),
+      );
+      _joinedHotspot = await Hotspot.connect(
+        HotspotInfo(qr.hotspotSsid!, qr.hotspotPassphrase),
+      );
+      if (!_joinedHotspot) {
+        status(
+          tr(
+            'Could not join the hotspot automatically. Trying the current network…',
+            'ما قدرت أوصل لنقطة الاتصال تلقائياً. عم أجرّب الشبكة الحالية…',
+          ),
+        );
+      }
+    }
+    final candidates = <String>{
+      ...qr.addresses,
+      // Usual local-only hotspot gateways, in case the receiver QR
+      // was rendered before its hotspot interface address appeared.
+      if (qr.hasHotspot) ...['192.168.43.1', '192.168.49.1'],
+    };
     Object? failure;
-    for (final address in qr.addresses) {
+    for (final address in candidates) {
       try {
-        await connect(qr.peer(address).full, '', qrToken: qr.secret);
+        await connect(
+          qr.peer(address).full,
+          '',
+          qrToken: qr.secret,
+          fetchCatalog: fetchCatalog,
+        );
         return;
       } on SocketException catch (e) {
         failure = e;
@@ -518,6 +692,10 @@ class AirLinkController extends ChangeNotifier {
               previous.files.length != value.files.length) {
             notifyListeners();
           }
+          if (value.status == IncomingBatchStatus.complete ||
+              value.status == IncomingBatchStatus.cancelled) {
+            unawaited(_stopHotspotIfIdle());
+          }
         },
       );
       try {
@@ -558,6 +736,7 @@ class AirLinkController extends ChangeNotifier {
         );
       }
       await discover();
+      if (tab == 2) unawaited(ensureHotspot());
     } catch (e) {
       status(describeError(e));
     } finally {
@@ -652,7 +831,12 @@ class AirLinkController extends ChangeNotifier {
     }
   }
 
-  Future<void> connect(String link, String code, {String? qrToken}) async {
+  Future<void> connect(
+    String link,
+    String code, {
+    String? qrToken,
+    bool fetchCatalog = true,
+  }) async {
     if (busy) return;
     busy = true;
     notifyListeners();
@@ -660,12 +844,17 @@ class AirLinkController extends ChangeNotifier {
     try {
       next = AirLinkClient(PeerLink.parse(link));
       status(
-        tr('Approve on the other device…', 'وافق على الطلب على الجهاز الآخر…'),
+        qrToken == null
+            ? tr(
+                'Approve on the other device…',
+                'وافق على الطلب على الجهاز الآخر…',
+              )
+            : tr('Connecting and starting…', 'جارٍ الاتصال والبدء…'),
       );
       final name = qrToken == null
           ? await next.pair(code)
           : await next.pairQr(qrToken);
-      final catalog = await next.files();
+      final catalog = fetchCatalog ? await next.files() : remoteFiles;
       client?.close();
       client = next;
       next = null;
@@ -734,7 +923,10 @@ class AirLinkController extends ChangeNotifier {
     final queueTotal = downloads != null
         ? downloads.fold<int>(0, (n, f) => n + f.size)
         : queueFiles.fold<int>(0, (n, f) => n + f.offer.size);
-    var queueDone = 0;
+    var completedBytes = 0;
+    var failedFiles = 0;
+    var completedOk = false;
+    fileProgress.clear();
     try {
       // The person just started this on screen, which is both the lawful
       // moment to start a foreground service and the only moment Android
@@ -752,8 +944,36 @@ class AirLinkController extends ChangeNotifier {
       try {
         await WakelockPlus.enable();
       } catch (_) {}
-      void report(TransferProgress value) {
-        progress = value;
+      // Several files move at once under one global chunk budget in
+      // the client; progress is per file in [fileProgress] and the
+      // aggregate bar/notification sums them honestly.
+      void report(String offerId, TransferProgress value) {
+        fileProgress[offerId] = value;
+        final activeDone = fileProgress.values.fold<int>(
+          0,
+          (sum, f) => sum + f.done,
+        );
+        final speed = fileProgress.values.fold<double>(
+          0,
+          (sum, f) => sum + f.bytesPerSecond,
+        );
+        final workers = fileProgress.values.fold<int>(
+          0,
+          (sum, f) => sum + f.workers,
+        );
+        final done = completedBytes + activeDone;
+        progress = TransferProgress(
+          fileProgress.length <= 1
+              ? value.name
+              : tr(
+                  '${fileProgress.length} files at once',
+                  '${fileProgress.length} ملفات معاً',
+                ),
+          done,
+          queueTotal,
+          speed,
+          workers,
+        );
         if (value.done == value.total) {
           message = tr('Verifying file…', 'جارٍ التحقق من الملف…');
         }
@@ -762,7 +982,7 @@ class AirLinkController extends ChangeNotifier {
             _outgoingNotice(
               sending: sending,
               name: value.name,
-              done: queueDone + value.done,
+              done: done,
               total: queueTotal,
             ),
             onAction: pause,
@@ -771,29 +991,76 @@ class AirLinkController extends ChangeNotifier {
         notifyListeners();
       }
 
+      void fileFinished(String offerId, int size) {
+        fileProgress.remove(offerId);
+        completedBytes += size;
+      }
+
+      /// Up to three files concurrently; the client's chunk budget
+      /// keeps total sockets sane. A pause stops new files starting
+      /// and surfaces after in-flight ones settle.
+      Future<void> runPool<T>(
+        List<T> items,
+        Future<void> Function(T item) body,
+      ) async {
+        var cursor = 0;
+        Object? cancelled;
+        Future<void> worker() async {
+          while (cursor < items.length && cancelled == null) {
+            if (activeClient.paused) {
+              cancelled = TransferCancelled();
+              return;
+            }
+            final item = items[cursor++];
+            try {
+              await body(item);
+            } on TransferCancelled catch (e) {
+              cancelled = e;
+              return;
+            }
+          }
+        }
+
+        await Future.wait([
+          for (var i = 0; i < 3 && i < items.length; i++) worker(),
+        ]);
+        if (cancelled != null) throw cancelled!;
+      }
+
       activeClient.paused = false;
       if (downloads != null) {
         final queue =
             resumed ?? (await _queueForDownloads(downloads, activeClient));
         final pending = _pendingIds(queue);
-        for (final offer in downloads) {
-          if (pending != null && !pending.contains(offer.id)) continue;
-          if (activeClient.paused) throw TransferCancelled();
-          final file = await activeClient.download(
-            offer,
-            store!,
-            onProgress: report,
-          );
-          await _markQueueItemComplete(queue?.id, offer.id);
-          queueDone += offer.size;
-          await record(
-            offer.name,
-            'received',
-            file.path,
-            size: offer.size,
-            peer: peerName,
-          );
-        }
+        final toDownload = pending == null
+            ? downloads
+            : downloads.where((o) => pending.contains(o.id)).toList();
+        await runPool(toDownload, (offer) async {
+          try {
+            final file = await activeClient.download(
+              offer,
+              store!,
+              onProgress: (value) => report(offer.id, value),
+            );
+            await _markQueueItemComplete(queue?.id, offer.id);
+            fileFinished(offer.id, offer.size);
+            await record(
+              offer.name,
+              'received',
+              file.path,
+              size: offer.size,
+              peer: peerName,
+            );
+          } on TransferCancelled {
+            rethrow;
+          } catch (e) {
+            // One failed file must not abandon the rest of the queue;
+            // its saved chunks stay resumable.
+            failedFiles++;
+            fileProgress.remove(offer.id);
+            debugPrint('AirLink: ${offer.name} failed: $e');
+          }
+        });
       } else {
         final queue =
             resumed ?? (await _queueForUploads(queueFiles, activeClient));
@@ -808,27 +1075,49 @@ class AirLinkController extends ChangeNotifier {
             batch.map((item) => item.offer).toList(),
             Platform.localHostname,
           );
-          for (final item in batch) {
-            if (activeClient.paused) throw TransferCancelled();
-            await activeClient.upload(
-              item.file,
-              item.offer,
-              onProgress: report,
-            );
-            await _markQueueItemComplete(queue?.id, item.offer.id);
-            queueDone += item.offer.size;
-            await record(
-              item.offer.name,
-              'sent',
-              item.file.path,
-              size: item.offer.size,
-              peer: peerName,
-            );
-          }
+          await runPool(batch, (item) async {
+            // From here the offer id is on the wire; the background
+            // hash must not switch it to the content-addressed form.
+            item.sending = true;
+            try {
+              await activeClient.upload(
+                item.file,
+                item.offer,
+                onProgress: (value) => report(item.offer.id, value),
+                digestFuture: item.digestFuture,
+              );
+              await _markQueueItemComplete(queue?.id, item.offer.id);
+              fileFinished(item.offer.id, item.offer.size);
+              await record(
+                item.offer.name,
+                'sent',
+                item.file.path,
+                size: item.offer.size,
+                peer: peerName,
+              );
+            } on TransferCancelled {
+              rethrow;
+            } catch (e) {
+              failedFiles++;
+              fileProgress.remove(item.offer.id);
+              debugPrint('AirLink: ${item.offer.name} failed: $e');
+              status(
+                tr(
+                  '${item.offer.name} did not finish; continuing with the rest. Retry later to resume it.',
+                  '${item.offer.name} لم يكتمل؛ أكمل بقية الملفات. أعد المحاولة لاحقًا لاستئنافه.',
+                ),
+              );
+            }
+          });
         }
       }
       status(
-        unavailable > 0
+        failedFiles > 0
+            ? tr(
+                '$failedFiles file(s) did not finish. Keep both devices on the same network and retry to resume them.',
+                '$failedFiles ملف لم يكتمل. أبقِ الجهازين على نفس الشبكة وأعد المحاولة لاستئنافها.',
+              )
+            : unavailable > 0
             ? tr(
                 'SHA-256 verified. $unavailable unavailable files stay in the resume queue.',
                 'تم التحقق بواسطة SHA-256. تبقى $unavailable ملفات غير متاحة في قائمة الاستئناف.',
@@ -838,12 +1127,23 @@ class AirLinkController extends ChangeNotifier {
                 'اكتمل النقل. تم التحقق بواسطة SHA-256.',
               ),
       );
+      completedOk = failedFiles == 0;
     } catch (e) {
       status(describeError(e));
     } finally {
       // Complete, paused, or failed: this session no longer needs the
       // process kept alive. An incoming session, if any, still does.
       await foreground.end('outgoing');
+      if (completedOk && _joinedHotspot) {
+        // Done: leave the receiver hotspot so this phone returns to
+        // its normal network. A failed or paused queue keeps the
+        // binding so retry resumes without rejoining.
+        _joinedHotspot = false;
+        client?.close();
+        client = null;
+        peerName = '';
+        await Hotspot.disconnect();
+      }
       try {
         await WakelockPlus.disable();
       } catch (_) {}
@@ -1057,8 +1357,8 @@ class AirLinkController extends ChangeNotifier {
   /// Scans in, pairs, then resumes: the whole safe sequence in one call.
   /// The QR is checked against the queue's stored public fingerprint before
   /// connecting, so a queue is never sent to a different receiver, and
-  /// pairing itself is the ordinary one, with a fresh secret, approval on
-  /// the receiver and the TLS pin. Throws [StateError] with the status
+  /// pairing itself is the ordinary one, with a fresh secret and the
+  /// TLS pin; scanning is the consent, no approval tap. Throws [StateError] with the status
   /// already set when the queue cannot resume.
   Future<void> resumeQueueWithQr(String queueId, String qrPayload) async {
     final queue = _storedQueue(queueId);
@@ -1161,15 +1461,20 @@ class AirLinkController extends ChangeNotifier {
           }
           final stored = item.sourceModifiedAt;
           final modified = await file.lastModified();
-          if (stored == null ||
+          var offer = item.offer;
+          if (!offer.digestKnown) {
+            // Queued before hashing finished; fill the digest in
+            // under the same id the chunks were sent with.
+            offer = offer.withDigest(await hashFile(file.path));
+          } else if (stored == null ||
               modified.millisecondsSinceEpoch !=
                   stored.millisecondsSinceEpoch) {
-            if (await hashFile(file.path) != item.offer.digest) {
+            if (await hashFile(file.path) != offer.digest) {
               unavailable++;
               continue;
             }
           }
-          available.add(SharedFile(item.offer, file));
+          available.add(SharedFile(offer, file));
         } catch (_) {
           unavailable++;
         }
@@ -1304,6 +1609,14 @@ class AirLinkController extends ChangeNotifier {
   Future<void> disconnect() async {
     client?.close();
     client = null;
+    if (_joinedHotspot) {
+      _joinedHotspot = false;
+      await Hotspot.disconnect();
+    }
+    if (hotspotInfo != null) {
+      hotspotInfo = null;
+      await Hotspot.stop();
+    }
     remoteFiles = [];
     peerName = '';
     await server?.close();
@@ -1327,6 +1640,8 @@ class AirLinkController extends ChangeNotifier {
     unawaited(foreground.endAll());
     _incomingRefresh?.cancel();
     client?.close();
+    unawaited(Hotspot.disconnect());
+    unawaited(Hotspot.stop());
     unawaited(server?.close() ?? Future<void>.value());
     if (discovery != null) unawaited(nsd.stopDiscovery(discovery!));
     if (registration != null) unawaited(nsd.unregister(registration!));

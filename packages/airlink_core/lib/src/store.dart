@@ -85,7 +85,7 @@ class TransferStore {
     await for (final e in _partial.list()) {
       if (e is! Directory) continue;
       try {
-        final offer = FileOffer.fromJson(
+        final offer = FileOffer.fromStoredJson(
           jsonDecode(await File(p.join(e.path, 'offer.json')).readAsString())
               as Map<String, dynamic>,
         );
@@ -126,6 +126,14 @@ class TransferStore {
   }
 
   Future<void> prepare(FileOffer offer) => _locked('prepare', () async {
+    final existing = _offers[offer.id];
+    if (existing != null && !existing.digestKnown && offer.digestKnown) {
+      final updated = existing.withDigest(offer.digest);
+      await _meta(
+        offer.id,
+      ).writeAsString(jsonEncode(updated.toJson()), flush: true);
+      _offers[offer.id] = updated;
+    }
     if (!_offers.containsKey(offer.id)) {
       final reserved = _offers.values.fold<int>(0, (sum, f) => sum + f.size);
       // Finalization briefly needs a second copy; retain a safety allowance.
@@ -154,6 +162,26 @@ class TransferStore {
 
   FileOffer offer(String id) =>
       _offers[id] ?? (throw const FormatException('Unknown transfer'));
+
+  /// Fills in a digest that was still being computed when the transfer
+  /// started. Refuses to change a digest that is already known, so a
+  /// second sender cannot re-point verification at other bytes.
+  Future<FileOffer> setDigest(String id, String digest) => _locked(
+    'prepare',
+    () async {
+      final current = offer(id);
+      if (current.digestKnown) {
+        if (current.digest != digest) {
+          throw const FormatException('Digest already set for this file');
+        }
+        return current;
+      }
+      final updated = current.withDigest(digest);
+      await _meta(id).writeAsString(jsonEncode(updated.toJson()), flush: true);
+      _offers[id] = updated;
+      return updated;
+    },
+  );
   Future<List<int>> completed(String id) async {
     final f = offer(id);
     if (_done.containsKey(id)) return _done[id]!.toList()..sort();
@@ -213,6 +241,9 @@ class TransferStore {
 
   Future<File> finish(String id) => _locked('finalize', () async {
     final f = offer(id);
+    if (!f.digestKnown) {
+      throw const FormatException('SHA-256 digest not yet provided');
+    }
     if (_activeChunks.any((key) => key.startsWith('$id/'))) {
       throw const FormatException('Chunks still in flight');
     }

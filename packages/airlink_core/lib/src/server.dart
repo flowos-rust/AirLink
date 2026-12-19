@@ -9,9 +9,21 @@ import 'store.dart';
 typedef PairApproval = Future<bool> Function(String address);
 
 class SharedFile {
-  SharedFile(this.offer, this.file);
-  final FileOffer offer;
+  SharedFile(this.offer, this.file, {this.digestFuture});
+  // Mutable: a file is selectable and sendable before its hash is
+  // done, so the offer starts with a pending digest and is replaced
+  // when hashing lands (same id while a transfer may be running).
+  FileOffer offer;
   final File file;
+
+  /// Background hash started at selection time, if the digest was not
+  /// known yet. Uploads await it only at finish, never before the
+  /// first chunk.
+  Future<String>? digestFuture;
+
+  /// True once a transfer started under the current offer id, so the
+  /// id must not switch to the content-addressed form mid-flight.
+  bool sending = false;
 }
 
 class AirLinkServer {
@@ -64,7 +76,7 @@ class AirLinkServer {
       port,
       identity.context,
     );
-    _server!.idleTimeout = const Duration(seconds: 30);
+    _server!.idleTimeout = const Duration(seconds: 120);
     _server!.listen((r) {
       unawaited(_handle(r));
     });
@@ -320,9 +332,16 @@ class AirLinkServer {
         _pairPending.add(ip);
         bool accepted;
         try {
-          accepted = await approvePair(
-            ip,
-          ).timeout(const Duration(seconds: 45), onTimeout: () => false);
+          // Scanning the receiver's fresh QR is itself the consent:
+          // the secret only exists on the receiver's screen for ten
+          // minutes, so asking again on the receiver only delays the
+          // send. The typed browser code keeps the approval prompt,
+          // because anyone on the network can type a code they saw.
+          accepted = viaQr
+              ? true
+              : await approvePair(
+                  ip,
+                ).timeout(const Duration(seconds: 45), onTimeout: () => false);
         } finally {
           _pairPending.remove(ip);
         }
@@ -358,7 +377,46 @@ class AirLinkServer {
         return;
       }
       if (r.uri.path == '/v1/files' && r.method == 'GET') {
-        _json(r, shared.values.map((e) => e.offer.toJson()).toList());
+        // One row per file even when a sending file is also aliased
+        // under its content-addressed id, and a known digest is
+        // always advertised with that id.
+        _json(
+          r,
+          shared.values
+              .toSet()
+              .map(
+                (e) =>
+                    (e.offer.digestKnown
+                            ? e.offer.withDigest(
+                                e.offer.digest,
+                                contentAddressed: true,
+                              )
+                            : e.offer)
+                        .toJson(),
+              )
+              .toList(),
+        );
+        return;
+      }
+      if (path.length == 4 &&
+          path[0] == 'v1' &&
+          path[1] == 'files' &&
+          path[3] == 'digest' &&
+          r.method == 'GET') {
+        final f = shared[path[2]];
+        if (f == null) {
+          _json(r, {'error': 'File no longer shared'}, 404);
+          return;
+        }
+        // The hash started at selection time; this normally answers
+        // at once, and the downloader asks in parallel with chunks.
+        final digest = f.offer.digestKnown
+            ? f.offer.digest
+            : await (f.digestFuture ?? hashFile(f.file.path)).timeout(
+                const Duration(minutes: 15),
+              );
+        if (!f.offer.digestKnown) f.offer = f.offer.withDigest(digest);
+        _json(r, {'sha256': digest});
         return;
       }
       if (path.length == 4 &&
@@ -520,6 +578,21 @@ class AirLinkServer {
           _json(r, {'error': 'Offer required for this session'}, 403);
           return;
         }
+        if (path.length == 4 && path[3] == 'digest' && r.method == 'POST') {
+          final data = await _body(r);
+          final digest = data['sha256'];
+          if (digest is! String ||
+              !RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+            throw const FormatException('Invalid SHA-256 digest');
+          }
+          final updated = await store.setDigest(id, digest);
+          final progress = batch.files[id];
+          if (progress != null) {
+            _incomingUpdate(batch, updated, progress.done, progress.status);
+          }
+          _json(r, {'ok': true});
+          return;
+        }
         if (path.length == 4 && path[3] == 'finish' && r.method == 'POST') {
           final already = _completed[id];
           if (already != null) {
@@ -571,7 +644,7 @@ class AirLinkServer {
             await store.writeChunk(
               id,
               index,
-              r.timeout(const Duration(seconds: 30)),
+              r.timeout(const Duration(seconds: 60)),
             );
           } finally {
             _activeUploads--;

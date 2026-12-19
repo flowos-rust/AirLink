@@ -1,0 +1,285 @@
+package app.airlink.airlink
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodChannel
+
+/**
+ * Local-only hotspot for pairing, so the two phones need no shared
+ * Wi-Fi and the user never opens system settings.
+ *
+ * Receiver: [startHotspot] asks for the runtime permission Android
+ * requires (NEARBY_WIFI_DEVICES on Android 13+, fine location before
+ * that), then `WifiManager.startLocalOnlyHotspot`. The SSID and
+ * passphrase go back to Dart, which embeds them in the pairing QR.
+ *
+ * Sender: [connectHotspot] joins that network through
+ * `WifiNetworkSpecifier` and binds the process to it, so transfer
+ * sockets use the hotspot despite it having no internet. Android
+ * shows its own one-time connect dialog; no app can bypass it.
+ *
+ * Every failure answers null/false; Dart falls back to shared Wi-Fi
+ * guidance instead of hanging.
+ */
+class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) {
+    private val wifi: WifiManager =
+        activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val connectivity: ConnectivityManager =
+        activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var hotspotInfo: Map<String, String?>? = null
+    private var startReply: MethodChannel.Result? = null
+    private var permissionReply: MethodChannel.Result? = null
+
+    private var boundNetwork: Network? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var connectReply: MethodChannel.Result? = null
+
+    init {
+        MethodChannel(messenger, "app.airlink.airlink/hotspot")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startHotspot" -> startHotspot(result)
+                    "stopHotspot" -> {
+                        stopHotspot()
+                        result.success(null)
+                    }
+                    "connectHotspot" -> {
+                        val ssid = call.argument<String>("ssid")
+                        val passphrase = call.argument<String>("passphrase")
+                        if (ssid.isNullOrEmpty()) result.success(false)
+                        else connectHotspot(ssid, passphrase, result)
+                    }
+                    "disconnectHotspot" -> {
+                        disconnectHotspot()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun requiredPermission(): String =
+        if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+        else Manifest.permission.ACCESS_FINE_LOCATION
+
+    private fun startHotspot(result: MethodChannel.Result) {
+        hotspotInfo?.let {
+            result.success(it)
+            return
+        }
+        if (startReply != null || permissionReply != null) {
+            result.success(null)
+            return
+        }
+        val permission = requiredPermission()
+        if (activity.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            // Dart shows the Arabic explanation before calling, so the
+            // system dialog is not a surprise.
+            permissionReply = result
+            activity.requestPermissions(arrayOf(permission), REQUEST_CODE)
+            return
+        }
+        launchHotspot(result)
+    }
+
+    fun onPermissionResult(requestCode: Int, grantResults: IntArray) {
+        if (requestCode != REQUEST_CODE) return
+        val reply = permissionReply ?: return
+        permissionReply = null
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            launchHotspot(reply)
+        } else {
+            reply.success(null)
+        }
+    }
+
+    private fun launchHotspot(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < 26) {
+            result.success(null)
+            return
+        }
+        startReply = result
+        try {
+            wifi.startLocalOnlyHotspot(
+                object : WifiManager.LocalOnlyHotspotCallback() {
+                    override fun onStarted(
+                        started: WifiManager.LocalOnlyHotspotReservation
+                    ) {
+                        reservation = started
+                        val info = describe(started)
+                        hotspotInfo = info
+                        answerStart(info)
+                    }
+
+                    override fun onStopped() {
+                        reservation = null
+                        hotspotInfo = null
+                        answerStart(null)
+                    }
+
+                    override fun onFailed(reason: Int) {
+                        reservation = null
+                        hotspotInfo = null
+                        answerStart(null)
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (_: Exception) {
+            // SecurityException when an OEM still wants location, or
+            // IllegalStateException when a hotspot is already running
+            // outside the app. Dart shows the fallback guidance.
+            answerStart(null)
+        }
+    }
+
+    private fun answerStart(info: Map<String, String?>?) {
+        val reply = startReply ?: return
+        startReply = null
+        try {
+            reply.success(info)
+        } catch (_: Exception) {
+            // Engine detached while the hotspot was starting.
+        }
+    }
+
+    private fun describe(
+        started: WifiManager.LocalOnlyHotspotReservation
+    ): Map<String, String?>? {
+        var ssid: String? = null
+        var passphrase: String? = null
+        if (Build.VERSION.SDK_INT >= 30) {
+            val config = started.softApConfiguration
+            passphrase = config.passphrase
+            ssid = if (Build.VERSION.SDK_INT >= 33) {
+                config.wifiSsid?.toString()
+            } else {
+                @Suppress("DEPRECATION")
+                config.ssid
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val config = started.wifiConfiguration
+            ssid = config?.SSID
+            passphrase = config?.preSharedKey
+        }
+        val cleanSsid = ssid?.trim('"')?.takeIf { it.isNotEmpty() } ?: return null
+        return mapOf("ssid" to cleanSsid, "passphrase" to passphrase)
+    }
+
+    private fun stopHotspot() {
+        try {
+            reservation?.close()
+        } catch (_: Exception) {
+            // Already stopped by the system.
+        }
+        reservation = null
+        hotspotInfo = null
+    }
+
+    private fun connectHotspot(
+        ssid: String,
+        passphrase: String?,
+        result: MethodChannel.Result
+    ) {
+        if (Build.VERSION.SDK_INT < 29) {
+            // WifiNetworkSpecifier arrived in Android 10; older phones
+            // join the hotspot manually from Wi-Fi settings.
+            result.success(false)
+            return
+        }
+        disconnectHotspot()
+        connectReply = result
+        val specifier = WifiNetworkSpecifier.Builder()
+            .setSsid(ssid)
+            .apply {
+                if (!passphrase.isNullOrEmpty()) setWpa2Passphrase(passphrase)
+            }
+            .build()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specifier)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                boundNetwork = network
+                // Route this process over the hotspot: it has no
+                // internet, so Android would otherwise keep sockets
+                // on mobile data and the receiver stays unreachable.
+                connectivity.bindProcessToNetwork(network)
+                answerConnect(true)
+            }
+
+            override fun onUnavailable() {
+                answerConnect(false)
+            }
+
+            override fun onLost(network: Network) {
+                if (boundNetwork == network) {
+                    boundNetwork = null
+                    connectivity.bindProcessToNetwork(null)
+                }
+            }
+        }
+        networkCallback = callback
+        try {
+            // 45 s covers the system connect dialog plus association.
+            connectivity.requestNetwork(request, callback, 45_000)
+        } catch (_: Exception) {
+            answerConnect(false)
+        }
+    }
+
+    private fun answerConnect(ok: Boolean) {
+        val reply = connectReply ?: return
+        connectReply = null
+        try {
+            reply.success(ok)
+        } catch (_: Exception) {
+            // Engine detached while connecting.
+        }
+    }
+
+    private fun disconnectHotspot() {
+        networkCallback?.let {
+            try {
+                connectivity.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+                // Already unregistered after a timeout.
+            }
+        }
+        networkCallback = null
+        if (boundNetwork != null) {
+            boundNetwork = null
+            connectivity.bindProcessToNetwork(null)
+        }
+    }
+
+    fun dispose() {
+        stopHotspot()
+        disconnectHotspot()
+        answerStart(null)
+        answerConnect(false)
+        permissionReply?.success(null)
+        permissionReply = null
+    }
+
+    private companion object {
+        const val REQUEST_CODE = 992
+    }
+}

@@ -49,6 +49,23 @@ abstract final class FileActions {
     return false;
   }
 
+  /// Opens the system hotspot/tethering settings on Android. AirLink
+  /// transfers over an existing local network; it does not create one,
+  /// so when no Wi-Fi is shared the receiver enables its hotspot there
+  /// and the sender joins it like any Wi-Fi network.
+  static Future<bool> openHotspotSettings() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await channel.invokeMethod<bool>('openHotspotSettings') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static bool get canOpenHotspotSettings => Platform.isAndroid;
+
   static Future<bool> share(String path) async =>
       canShare && File(path).existsSync() && await _invoke('share', path);
 

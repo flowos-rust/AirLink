@@ -26,6 +26,47 @@ void main() {
       expect(parsed.addresses.length, 2);
     },
   );
+  test('hotspot credentials ride in the QR for the sender to join', () {
+    final withHotspot = PairingQr(
+      addresses: ['192.168.43.1'],
+      port: 53317,
+      fingerprint: 'ab' * 32,
+      secret: randomToken(32),
+      expires: clock.add(const Duration(minutes: 10)),
+      hotspotSsid: 'AndroidShare_1234',
+      hotspotPassphrase: 'secret-pass-9',
+    );
+    final parsed = PairingQr.parse(withHotspot.encode(), now: clock);
+    expect(parsed.hasHotspot, isTrue);
+    expect(parsed.hotspotSsid, 'AndroidShare_1234');
+    expect(parsed.hotspotPassphrase, 'secret-pass-9');
+    expect(payload().hasHotspot, isFalse);
+    for (final bad in [
+      PairingQr(
+        addresses: ['192.168.43.1'],
+        port: 53317,
+        fingerprint: 'ab' * 32,
+        secret: randomToken(32),
+        expires: clock.add(const Duration(minutes: 10)),
+        hotspotSsid: 'x' * 33,
+        hotspotPassphrase: 'secret-pass-9',
+      ),
+      PairingQr(
+        addresses: ['192.168.43.1'],
+        port: 53317,
+        fingerprint: 'ab' * 32,
+        secret: randomToken(32),
+        expires: clock.add(const Duration(minutes: 10)),
+        hotspotSsid: 'AndroidShare_1234',
+        hotspotPassphrase: 'short',
+      ),
+    ]) {
+      expect(
+        () => PairingQr.parse(bad.encode(), now: clock),
+        throwsFormatException,
+      );
+    }
+  });
   test(
     'rejects stale, malformed, internet, hostname and oversized QR payloads',
     () {

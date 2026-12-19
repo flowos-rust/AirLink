@@ -143,8 +143,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             title: Text(tr('Allow this device?', 'السماح لهذا الجهاز؟')),
             content: Text(
               tr(
-                'A device at $ip scanned your QR or entered your browser code. Allow this device?',
-                'مسح جهاز بعنوان $ip رمزك أو أدخل رمز المتصفح. هل تسمح لهذا الجهاز؟',
+                'A device at $ip entered your browser code. Allow this device?',
+                'أدخل جهاز بعنوان $ip رمز المتصفح. هل تسمح لهذا الجهاز؟',
               ),
             ),
             actions: [
@@ -188,8 +188,12 @@ class _AirLinkHomeState extends State<AirLinkHome> {
       MaterialPageRoute(builder: (_) => ScanReceiverPage(arabic: c.arabic)),
     );
     if (payload == null || !mounted) return;
+    // Immediate feedback: scanning is the go signal, no dead wait
+    // and no approval tap on the receiver.
+    c.status(tr('Connecting and starting…', 'جارٍ الاتصال والبدء…'));
+    if (c.selected.isNotEmpty) c.go(3);
     try {
-      await c.connectQr(payload);
+      await c.connectQr(payload, fetchCatalog: c.selected.isEmpty);
       if (c.selected.isNotEmpty) await c.transfer();
     } catch (e) {
       if (mounted) {
@@ -640,6 +644,46 @@ class _AirLinkHomeState extends State<AirLinkHome> {
           onPressed: c.busy ? null : () => connect(),
           child: Text(tr('Scan another receiver', 'مسح رمز مستقبِل آخر')),
         ),
+      if (c.needsNetworkHelp) networkHelp(),
+    ],
+  );
+
+  /// Fallback when the automatic hotspot could not be created or
+  /// joined (permission denied, OEM refusal, old Android). Say so
+  /// plainly, with the exact manual steps and a button into system
+  /// settings, instead of a bare connection error.
+  Widget networkHelp() => Column(
+    children: [
+      const SizedBox(height: 16),
+      card(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            badge(
+              Icons.wifi_tethering,
+              tr('NO SHARED NETWORK?', 'ما في شبكة مشتركة؟'),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              tr(
+                'The automatic hotspot did not work here. Manual way: 1) On the receiving device, turn on its hotspot. 2) On the sending device, join that hotspot like Wi-Fi. 3) Then scan the QR again. Or join both devices to the same Wi-Fi.',
+                'نقطة الاتصال التلقائية ما اشتغلت هون. الطريقة اليدوية: ١) على جهاز الاستقبال شغّل نقطة الاتصال (الهوت سبوت). ٢) على جهاز الإرسال وصّل عليها مثل أي شبكة Wi-Fi. ٣) بعدين امسح رمز QR من جديد. أو وصّل الجهازين على نفس شبكة Wi-Fi.',
+              ),
+              style: const TextStyle(color: muted, height: 1.6),
+            ),
+            if (FileActions.canOpenHotspotSettings) ...[
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: () => FileActions.openHotspotSettings(),
+                icon: const AirIcon(Icons.settings),
+                label: Text(
+                  tr('Open hotspot settings', 'افتح إعدادات نقطة الاتصال'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     ],
   );
   Widget receive() => Column(
@@ -648,10 +692,11 @@ class _AirLinkHomeState extends State<AirLinkHome> {
       heading(
         tr('Ready to receive.', 'جاهز للاستقبال.'),
         tr(
-          'The sender selects files, then scans this QR. Keep both devices on the same Wi-Fi or hotspot.',
-          'المرسِل يحدد الملفات ثم يمسح هذا الرمز. وصّل الجهازين بنفس شبكة Wi-Fi أو نقطة الاتصال.',
+          'The sender selects files, then scans this QR. AirLink creates a hotspot here and the sender joins it by itself; scanning starts the send at once.',
+          'المرسِل يحدد الملفات ثم يمسح هاد الرمز. AirLink بينشئ نقطة اتصال هون والمرسِل بيتصل عليها لحاله، والمسح بيبدأ الإرسال فوراً.',
         ),
       ),
+      if (c.needsNetworkHelp) networkHelp(),
       if (c.server == null)
         FilledButton.icon(
           onPressed: c.starting || !c.ready ? null : c.host,
@@ -681,8 +726,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
               ),
               Text(
                 tr(
-                  'Approve the sender here when prompted. Keep AirLink open during the transfer.',
-                  'وافق على المرسِل هنا عند ظهور الطلب، وأبقِ AirLink مفتوحًا أثناء النقل.',
+                  'No approval needed: scanning this QR is the consent. Keep AirLink open during the transfer.',
+                  'ما في موافقة: مسح هاد الرمز هو الموافقة، والإرسال بيبدأ فوراً. أبقِ AirLink مفتوحاً أثناء النقل.',
                 ),
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: muted, fontSize: 13, height: 1.6),
@@ -1201,7 +1246,7 @@ class _AirLinkHomeState extends State<AirLinkHome> {
   /// Resumes one stored queue after a *fresh* scan. This deliberately does
   /// not use [connect], whose auto-transfer would send whatever is selected
   /// now; [AirLinkController.resumeQueueWithQr] checks the QR fingerprint
-  /// against the queue, pairs with receiver approval, then moves only that
+  /// against the queue, pairs by the scan itself, then moves only that
   /// queue's pending files. Nothing stored can reconnect by itself.
   Future<void> resumeStoredQueue(ResumeQueue queue) async {
     if (c.busy) return;
@@ -1287,8 +1332,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
         const SizedBox(height: 4),
         Text(
           tr(
-            'Remembered on this device only, without any pairing secret. Resuming always needs a fresh QR scan and approval on the other device.',
-            'محفوظة على هذا الجهاز فقط، دون أي سر اقتران. يحتاج الاستئناف دائمًا مسح QR جديدًا وموافقة على الجهاز الآخر.',
+            'Remembered on this device only, without any pairing secret. Resuming always needs a fresh QR scan.',
+            'محفوظة على هذا الجهاز فقط، دون أي سر اقتران. يحتاج الاستئناف دائمًا مسح QR جديدًا.',
           ),
           style: const TextStyle(color: muted),
         ),
@@ -1467,6 +1512,32 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                     '${size(progress.bytesPerSecond)}/s · ${progress.remaining?.inSeconds ?? '—'} ${tr('s left', 'ثانية متبقية')} · ${progress.workers} ${tr('connections', 'اتصالات')}',
                     style: const TextStyle(color: neon),
                   ),
+                  if (c.fileProgress.length > 1) ...[
+                    const SizedBox(height: 14),
+                    for (final file in c.fileProgress.values) ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              file.name.split('/').last,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '${(file.fraction * 100).toStringAsFixed(0)}%',
+                            style: const TextStyle(color: muted),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      LinearProgressIndicator(
+                        value: file.fraction,
+                        minHeight: 4,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                  ],
                   const SizedBox(height: 18),
                   if (c.busy)
                     OutlinedButton.icon(
@@ -1751,7 +1822,7 @@ class _AirLinkHomeState extends State<AirLinkHome> {
               title: Text(tr('Security', 'الأمان')),
               subtitle: Text(
                 tr(
-                  'TLS + pinned certificate · pairing approval · SHA-256',
+                  'TLS + pinned certificate · QR pairing · SHA-256',
                   'TLS مع تثبيت الشهادة · موافقة الاقتران · SHA-256',
                 ),
               ),
