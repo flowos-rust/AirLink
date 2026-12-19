@@ -73,6 +73,15 @@ String hotspotPermissionLabel(bool? granted, {required bool arabic}) =>
       (null, false) => 'Hotspot permission: checking…',
     };
 
+/// The pairing QR exists only once a hotspot is actually on: either
+/// the app-created local-only hotspot is ready (credentials ride in
+/// the QR) or the user turned the system hotspot on manually and
+/// confirmed it. No QR, and no silent same-Wi-Fi bypass, before that.
+bool hotspotQrVisible({
+  required bool appHotspotReady,
+  required bool manualConfirmed,
+}) => appHotspotReady || manualConfirmed;
+
 /// Android local-only hotspot bridge (`HotspotBridge.kt`).
 ///
 /// Receiver side: requests the runtime permission Android requires

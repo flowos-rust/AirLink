@@ -667,8 +667,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             const SizedBox(height: 12),
             Text(
               tr(
-                'The automatic hotspot did not work here. Manual way: 1) On the receiving device, turn on its hotspot. 2) On the sending device, join that hotspot like Wi-Fi. 3) Then scan the QR again. Or join both devices to the same Wi-Fi.',
-                'نقطة الاتصال التلقائية ما اشتغلت هون. الطريقة اليدوية: ١) على جهاز الاستقبال شغّل نقطة الاتصال (الهوت سبوت). ٢) على جهاز الإرسال وصّل عليها مثل أي شبكة Wi-Fi. ٣) بعدين امسح رمز QR من جديد. أو وصّل الجهازين على نفس شبكة Wi-Fi.',
+                'AirLink could not turn the hotspot on here. Open the system hotspot settings, turn it on manually, come back and confirm — only then does the QR appear. The sender joins that hotspot, then scans.',
+                'AirLink ما قدر يشغّل نقطة الاتصال هون. افتح إعدادات نقطة اتصال النظام، شغّلها يدوياً، ارجع وأكّد — وبس وقتها بيظهر QR. المرسِل بيتصل على النقطة وبعدين بيمسح.',
               ),
               style: const TextStyle(color: muted, height: 1.6),
             ),
@@ -729,7 +729,15 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             ),
             style: const TextStyle(color: muted, height: 1.5),
           ),
-          if (state != HotspotState.ready) ...[
+          if (!c.qrVisible) ...[
+            const SizedBox(height: 12),
+            Text(
+              tr(
+                'AirLink transfers through a hotspot this device creates. Press Agree to turn it on — Android will ask for the nearby-devices permission first. The QR appears only after the hotspot is on.',
+                'AirLink بينقل عبر نقطة اتصال بينشئها هاد الجهاز. اضغط موافق لتشغيلها — أندرويد رح يطلب صلاحية الأجهزة القريبة أولاً. رمز QR بيظهر بس بعد ما تشتغل النقطة.',
+              ),
+              style: const TextStyle(color: muted, height: 1.6),
+            ),
             const SizedBox(height: 14),
             FilledButton.icon(
               onPressed: state == HotspotState.starting
@@ -737,12 +745,35 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                   : () => unawaited(c.ensureHotspot()),
               icon: const AirIcon(Icons.wifi_tethering),
               label: Text(
-                tr(
-                  'Create hotspot (asks permission)',
-                  'إنشاء نقطة الاتصال (بيطلب الصلاحية)',
-                ),
+                tr('Agree — turn on hotspot', 'موافق — شغّل نقطة الاتصال'),
               ),
             ),
+            if (state == HotspotState.failed) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: FileActions.canOpenHotspotSettings
+                    ? () => FileActions.openHotspotSettings()
+                    : null,
+                icon: const AirIcon(Icons.settings),
+                label: Text(
+                  tr(
+                    'Open system hotspot settings',
+                    'افتح إعدادات نقطة اتصال النظام',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: c.confirmManualHotspot,
+                icon: const AirIcon(Icons.check_circle_outline),
+                label: Text(
+                  tr(
+                    'I turned it on manually — show QR',
+                    'شغّلتها يدوياً — أظهر QR',
+                  ),
+                ),
+              ),
+            ],
           ],
         ],
       ),
@@ -775,15 +806,15 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             children: [
               badge(Icons.lock_outline, tr('TLS ENCRYPTED', 'اتصال مشفّر')),
               const SizedBox(height: 24),
-              if (c.hotspotState == HotspotState.starting)
+              if (!c.qrVisible)
                 Column(
                   children: [
                     const CircularProgressIndicator(),
                     const SizedBox(height: 14),
                     Text(
                       tr(
-                        'Creating the hotspot first, so the QR carries it. Do not scan yet.',
-                        'عم أنشئ نقطة الاتصال أولاً حتى يكون رمز QR شاملها. لا تمسح بعد.',
+                        'The QR appears only after the hotspot is on. Press Agree above first.',
+                        'رمز QR بيظهر بس بعد ما تشتغل نقطة الاتصال. اضغط موافق فوق أولاً.',
                       ),
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: muted, height: 1.6),
@@ -817,7 +848,7 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             ],
           ),
         ),
-      if (c.server != null)
+      if (c.server != null && c.qrVisible)
         ExpansionTile(
           title: Text(tr('Browser compatibility', 'التوافق مع المتصفح')),
           trailing: const AirIcon(Icons.arrow_drop_down),

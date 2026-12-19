@@ -90,6 +90,28 @@ class AirLinkController extends ChangeNotifier {
   /// as the app silently skipping the request. Null = still checking.
   bool? hotspotPermissionGranted;
 
+  /// User turned the system hotspot on manually (app creation failed
+  /// or was refused) and confirmed it. Only then may the QR show;
+  /// its credentials are the system ones the sender joins manually.
+  bool manualHotspotConfirmed = false;
+
+  bool get qrVisible => hotspotQrVisible(
+    appHotspotReady: hotspotState == HotspotState.ready,
+    manualConfirmed: manualHotspotConfirmed,
+  );
+
+  void confirmManualHotspot() {
+    manualHotspotConfirmed = true;
+    status(
+      tr(
+        'Manual hotspot confirmed. The sender joins it, then scans the QR.',
+        'تم تأكيد نقطة الاتصال اليدوية. المرسِل بيتصل عليها وبعدين بيمسح QR.',
+      ),
+    );
+    unawaited(refreshQr(rotate: false));
+    notifyListeners();
+  }
+
   /// Exact Arabic reason the hotspot could not start, when failed.
   String? hotspotFailure;
   bool get hotspotFailed => hotspotState == HotspotState.failed;
@@ -265,12 +287,17 @@ class AirLinkController extends ChangeNotifier {
       // immediately in parallel: chaining it behind host() meant a
       // slow or failed host start silently skipped the permission
       // request altogether.
+      // Consent first: entering Receive shows the agree page and the
+      // permission state; the hotspot is created only when the user
+      // presses موافق/Agree there. Nothing starts silently.
       unawaited(refreshHotspotPermission());
-      unawaited(ensureHotspot());
       unawaited(host());
       unawaited(refreshQr(rotate: false));
     }
-    if (value != 2) unawaited(_stopHotspotIfIdle());
+    if (value != 2) {
+      manualHotspotConfirmed = false;
+      unawaited(_stopHotspotIfIdle());
+    }
     if (value == 3) {
       unawaited(refreshReceivedFiles());
       unawaited(refreshResumeQueues());
@@ -853,7 +880,6 @@ class AirLinkController extends ChangeNotifier {
           ),
         );
       }
-      if (tab == 2) unawaited(ensureHotspot());
       unawaited(discover());
     } catch (e) {
       status(describeError(e));

@@ -18,4 +18,19 @@ void main() {
     expect(hotspotPermissionLabel(false, arabic: true), contains('غير ممنوحة'));
     expect(hotspotPermissionLabel(null, arabic: false), contains('checking'));
   });
+
+  test('QR stays hidden until a hotspot is actually on', () {
+    expect(
+      hotspotQrVisible(appHotspotReady: false, manualConfirmed: false),
+      isFalse,
+    );
+    expect(
+      hotspotQrVisible(appHotspotReady: true, manualConfirmed: false),
+      isTrue,
+    );
+    expect(
+      hotspotQrVisible(appHotspotReady: false, manualConfirmed: true),
+      isTrue,
+    );
+  });
 }
