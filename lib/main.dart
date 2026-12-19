@@ -48,17 +48,26 @@ class AirLinkApp extends StatefulWidget {
   State<AirLinkApp> createState() => _AirLinkAppState();
 }
 
-class _AirLinkAppState extends State<AirLinkApp> {
+class _AirLinkAppState extends State<AirLinkApp> with WidgetsBindingObserver {
   final c = AirLinkController();
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.initialize) unawaited(c.initialize());
     if (widget.initialize) unawaited(AppServices.instance.initialize());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(c.onAppResumed());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     c.dispose();
     super.dispose();
   }
@@ -675,7 +684,7 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             if (FileActions.canOpenHotspotSettings) ...[
               const SizedBox(height: 14),
               OutlinedButton.icon(
-                onPressed: () => FileActions.openHotspotSettings(),
+                onPressed: () => unawaited(c.openManualHotspotSettings()),
                 icon: const AirIcon(Icons.settings),
                 label: Text(
                   tr('Open hotspot settings', 'افتح إعدادات نقطة الاتصال'),
@@ -752,7 +761,7 @@ class _AirLinkHomeState extends State<AirLinkHome> {
               const SizedBox(height: 10),
               OutlinedButton.icon(
                 onPressed: FileActions.canOpenHotspotSettings
-                    ? () => FileActions.openHotspotSettings()
+                    ? () => unawaited(c.openManualHotspotSettings())
                     : null,
                 icon: const AirIcon(Icons.settings),
                 label: Text(
@@ -1053,6 +1062,16 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                   ),
                 ],
               ),
+              if (c.hotspotInfo != null) ...[
+                const SizedBox(height: 14),
+                Text(
+                  '${c.hotspotInfo!.ssid}'
+                  '${c.hotspotInfo!.band == null ? '' : ' · ${c.hotspotInfo!.band}'}'
+                  '${c.hotspotInfo!.address == null ? '' : ' · ${c.hotspotInfo!.address}'}'
+                  ' · ${tr('instant aggregate speed', 'سرعة لحظية مجمّعة')}',
+                  style: const TextStyle(color: muted, fontSize: 13),
+                ),
+              ],
               const SizedBox(height: 22),
               Wrap(
                 spacing: 12,

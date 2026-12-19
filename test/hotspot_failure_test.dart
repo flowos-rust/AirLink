@@ -7,6 +7,10 @@ void main() {
     expect(hotspotFailureArabic('denied_permanent', null), contains('نهائياً'));
     expect(hotspotFailureArabic('failed', 4), contains('ممنوع'));
     expect(hotspotFailureArabic('failed', 1), contains('قناة'));
+    expect(hotspotFailureArabic('timeout', null), contains('ما رد'));
+    expect(hotspotFailureArabic('unverified', null), contains('مش شغالة'));
+    expect(hotspotFailureArabic('wifi_off', null), contains('الواي فاي مطفي'));
+    expect(hotspotFailureArabic('location_off', null), contains('الموقع مطفي'));
     expect(
       hotspotFailureArabic('exception', 'SecurityException'),
       contains('SecurityException'),

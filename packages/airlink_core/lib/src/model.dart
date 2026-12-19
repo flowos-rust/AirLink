@@ -15,8 +15,7 @@ String randomToken([int bytes = 32]) => base64Url
 
 /// Explicit offer id for a file whose digest is still being computed,
 /// so its chunks are addressable before hashing finishes.
-String randomOfferId() =>
-    sha256.convert(utf8.encode(randomToken())).toString();
+String randomOfferId() => sha256.convert(utf8.encode(randomToken())).toString();
 
 String safeRelativePath(String input) {
   final parts = input.replaceAll('\\', '/').split('/');
@@ -87,17 +86,14 @@ class FileOffer {
         .toString();
     if (size < 0 ||
         size > maxFileSize ||
-        (digest.isNotEmpty &&
-            !RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) ||
+        (digest.isNotEmpty && !RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) ||
         (id != null && !RegExp(r'^[a-f0-9]{64}$').hasMatch(id)) ||
         (digest.isEmpty && id == null) ||
-        (!explicitId &&
-            digest.isNotEmpty &&
-            id != null &&
-            id != derived)) {
+        (!explicitId && digest.isNotEmpty && id != null && id != derived)) {
       throw const FormatException('Invalid file metadata');
     }
   }
+
   final String name;
   final int size;
   final String digest;
@@ -277,4 +273,31 @@ class IncomingTransfer {
           DateTime.now().difference(updatedAt) > const Duration(seconds: 5)
       ? null
       : Duration(seconds: ((total - done) / bytesPerSecond).ceil());
+}
+
+/// Rolling-window speed meter over aggregate bytes. The old display
+/// divided one file's bytes by time since its offer (including join
+/// and setup) and overwrote the batch speed per file, so three files
+/// at ~450 KB/s each displayed as one file's 256 KB/s while the
+/// status bar showed ~1.4 MB/s. This meters total bytes over the
+/// last few seconds only.
+class SpeedMeter {
+  SpeedMeter({this.window = const Duration(seconds: 3)});
+  final Duration window;
+  final List<(DateTime, int)> _samples = [];
+  double add(int totalBytes, [DateTime? now]) {
+    final at = now ?? DateTime.now();
+    if (_samples.isEmpty || totalBytes != _samples.last.$2) {
+      _samples.add((at, totalBytes));
+    }
+    _samples.removeWhere((e) => at.difference(e.$1) > window);
+    if (_samples.length < 2) return 0;
+    final first = _samples.first;
+    final seconds = at.difference(first.$1).inMicroseconds / 1000000;
+    if (seconds < 0.25) return 0;
+    final delta = totalBytes - first.$2;
+    return delta <= 0 ? 0 : delta / seconds;
+  }
+
+  void reset() => _samples.clear();
 }

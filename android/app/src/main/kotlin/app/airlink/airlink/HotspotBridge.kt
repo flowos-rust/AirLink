@@ -15,6 +15,8 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.location.LocationManager
+import java.net.NetworkInterface
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 
@@ -49,6 +51,9 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
     private var hotspotInfo: Map<String, Any?>? = null
     private var triedFiveGhz = false
     private var startReply: MethodChannel.Result? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var startTimeout: Runnable? = null
+    private var addressesBefore: Set<String> = emptySet()
     private var permissionReply: MethodChannel.Result? = null
 
     private var boundNetwork: Network? = null
@@ -128,6 +133,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
                         else connectHotspot(ssid, passphrase, result)
                     }
                     "linkInfo" -> result.success(linkInfo())
+                    "detectHotspot" -> result.success(detectHotspot())
                     "disconnectHotspot" -> {
                         disconnectHotspot()
                         result.success(null)
@@ -184,12 +190,66 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
             result.success(mapOf("status" to "unsupported"))
             return
         }
+        if (!wifi.isWifiEnabled) {
+            result.success(mapOf("status" to "wifi_off"))
+            return
+        }
+        if (Build.VERSION.SDK_INT < 33) {
+            val location = activity.getSystemService(Context.LOCATION_SERVICE)
+                as? LocationManager
+            val on = try {
+                location?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+                    location?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+            } catch (_: Exception) { true }
+            if (!on) {
+                result.success(mapOf("status" to "location_off"))
+                return
+            }
+        }
+        addressesBefore = localAddresses()
         startReply = result
         triedFiveGhz = false
         launchHotspotAttempt()
     }
 
+    private fun localAddresses(): Set<String> = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { iface ->
+                iface.inetAddresses.toList()
+                    .filter { it is java.net.Inet4Address }
+                    .map { iface.name + "=" + it.hostAddress }
+            }.toSet()
+    } catch (_: Exception) { emptySet() }
+
+    /** AP interface address that appeared with the hotspot, or an
+     *  ap/swlan interface. onStarted alone is not proof: some OEMs
+     *  report started while no AP interface ever comes up, which
+     *  showed "ready" for a hotspot that was not on. */
+    private fun apAddress(): String? {
+        val now = localAddresses()
+        val fresh = now - addressesBefore
+        val pool = if (fresh.isNotEmpty()) fresh else now
+        return pool.firstOrNull {
+            val name = it.substringBefore('=').lowercase()
+            name.contains("ap") || name.contains("swlan")
+        }?.substringAfter('=')
+            ?: fresh.firstOrNull()?.substringAfter('=')
+    }
+
     private fun launchHotspotAttempt() {
+        startTimeout?.let { handler.removeCallbacks(it) }
+        val timeout = Runnable {
+            if (startReply == null) return@Runnable
+            if (triedFiveGhz) {
+                triedFiveGhz = false
+                launchHotspotAttempt()
+            } else {
+                answerStart(mapOf("status" to "timeout"))
+            }
+        }
+        startTimeout = timeout
+        handler.postDelayed(timeout, 15_000)
         val callback = object : WifiManager.LocalOnlyHotspotCallback() {
             override fun onStarted(
                 started: WifiManager.LocalOnlyHotspotReservation
@@ -197,8 +257,32 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
                 reservation = started
                 acquireWifiLock()
                 val info = describe(started)
-                hotspotInfo = info
-                answerStart(info ?: mapOf("status" to "no_credentials"))
+                if (info == null) {
+                    answerStart(mapOf("status" to "no_credentials"))
+                    return
+                }
+                // Verify the AP interface actually exists before
+                // calling it ready; poll briefly, then fail honestly
+                // to the manual route instead of a false ready.
+                var waited = 0
+                fun check() {
+                    if (startReply == null) return
+                    val address = apAddress()
+                    if (address != null) {
+                        val verified = info + ("address" to address)
+                        hotspotInfo = verified
+                        answerStart(verified)
+                    } else if (waited >= 6000) {
+                        try { started.close() } catch (_: Exception) {}
+                        reservation = null
+                        hotspotInfo = null
+                        answerStart(mapOf("status" to "unverified"))
+                    } else {
+                        waited += 500
+                        handler.postDelayed({ check() }, 500)
+                    }
+                }
+                check()
             }
 
             override fun onStopped() {
@@ -255,6 +339,8 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
     private fun answerStart(info: Map<String, Any?>) {
         val reply = startReply ?: return
         startReply = null
+        startTimeout?.let { handler.removeCallbacks(it) }
+        startTimeout = null
         try {
             reply.success(info)
         } catch (_: Exception) {
@@ -297,6 +383,24 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
             "passphrase" to passphrase,
             "band" to band
         )
+    }
+
+    /** Actual AP state right now, for return-from-settings checks:
+     *  an up ap/swlan interface with an IPv4 address. The system
+     *  hotspot SSID is not reliably readable, so address is truth. */
+    private fun detectHotspot(): Map<String, Any?> {
+        val address = try {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .firstNotNullOfOrNull { iface ->
+                    val name = iface.name.lowercase()
+                    if (!name.contains("ap") && !name.contains("swlan")) null
+                    else iface.inetAddresses.toList()
+                        .firstOrNull { it is java.net.Inet4Address }
+                        ?.hostAddress
+                }
+        } catch (_: Exception) { null }
+        return mapOf("active" to (address != null), "address" to address)
     }
 
     private fun stopHotspot() {

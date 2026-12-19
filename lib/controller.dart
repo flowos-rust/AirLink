@@ -11,14 +11,16 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'app_services.dart';
+import 'file_actions.dart';
 import 'hotspot.dart';
+import 'native_transfer.dart';
 import 'local_data.dart';
 import 'transfer_foreground.dart';
 
 /// Visible build stamp, shown on Home/Receive/Settings so both
 /// devices can confirm they run the same new build. Keep in step
 /// with pubspec.yaml version.
-const appVersion = '1.3.1';
+const appVersion = '1.3.2';
 
 enum HotspotState { idle, starting, ready, failed }
 
@@ -100,17 +102,70 @@ class AirLinkController extends ChangeNotifier {
     manualConfirmed: manualHotspotConfirmed,
   );
 
-  void confirmManualHotspot() {
-    manualHotspotConfirmed = true;
+  bool _manualSettingsPending = false;
+  String? manualHotspotAddress;
+
+  /// Opens system hotspot settings and arms return detection: when
+  /// the user activates it there and comes back, onAppResumed
+  /// verifies the real AP state instead of trusting a tap.
+  Future<void> openManualHotspotSettings() async {
+    _manualSettingsPending = true;
     status(
       tr(
-        'Manual hotspot confirmed. The sender joins it, then scans the QR.',
-        'تم تأكيد نقطة الاتصال اليدوية. المرسِل بيتصل عليها وبعدين بيمسح QR.',
+        'Turn the hotspot on in system settings, then return here.',
+        'شغّل نقطة الاتصال من إعدادات النظام، وبعدين ارجع لهون.',
       ),
     );
-    unawaited(refreshQr(rotate: false));
+    await FileActions.openHotspotSettings();
+  }
+
+  Future<void> onAppResumed() async {
+    if (!_manualSettingsPending || tab != 2) return;
+    _manualSettingsPending = false;
+    await verifyManualHotspot();
+  }
+
+  /// Polls briefly (max ~5 s) for the AP interface after returning
+  /// from settings. Found: QR refreshes with that address at once.
+  /// Not found: honest Arabic failure, no false ready, no long wait.
+  Future<void> verifyManualHotspot() async {
+    hotspotState = HotspotState.starting;
+    notifyListeners();
+    String? address;
+    for (var i = 0; i < 10 && address == null; i++) {
+      address = await Hotspot.detectAddress();
+      if (address == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+    }
+    if (address == null) {
+      manualHotspotConfirmed = false;
+      hotspotState = HotspotState.failed;
+      hotspotFailure = tr(
+        'Hotspot is not actually on. Turn it on in system settings and return, or try creating it here.',
+        'نقطة الاتصال مش شغالة فعلياً. شغّلها من إعدادات النظام وارجع، أو جرّب إنشاءها من هون.',
+      );
+      needsNetworkHelp = true;
+      status(hotspotFailure!);
+      notifyListeners();
+      return;
+    }
+    manualHotspotAddress = address;
+    manualHotspotConfirmed = true;
+    hotspotState = HotspotState.idle;
+    needsNetworkHelp = false;
+    await refreshQr(rotate: false);
+    addresses = [address, ...addresses.where((a) => a != address)];
+    status(
+      tr(
+        'Hotspot is on ($address). The sender joins it, then scans the QR.',
+        'نقطة الاتصال شغالة ($address). المرسِل بيتصل عليها وبعدين بيمسح QR.',
+      ),
+    );
     notifyListeners();
   }
+
+  void confirmManualHotspot() => unawaited(verifyManualHotspot());
 
   /// Exact Arabic reason the hotspot could not start, when failed.
   String? hotspotFailure;
@@ -338,6 +393,7 @@ class AirLinkController extends ChangeNotifier {
     }
     hotspotState = HotspotState.starting;
     hotspotFailure = null;
+    notifyListeners();
     hotspotPermissionGranted = await Hotspot.permissionGranted();
     status(
       hotspotPermissionGranted == true
@@ -360,14 +416,27 @@ class AirLinkController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    // Never false-ready: the native side verified an AP interface
+    // address; without it this is a failure with the manual route,
+    // however long activation took or what the callback claimed.
+    if (result.info!.address == null) {
+      hotspotState = HotspotState.failed;
+      hotspotFailure = hotspotFailureArabic('unverified', null);
+      needsNetworkHelp = true;
+      await Hotspot.stop();
+      status(hotspotFailure!);
+      notifyListeners();
+      return;
+    }
     hotspotInfo = result.info;
     hotspotState = HotspotState.ready;
     needsNetworkHelp = false;
-    for (var attempt = 0; attempt < 4; attempt++) {
-      await Future<void>.delayed(const Duration(milliseconds: 700));
-      await refreshQr(rotate: false);
-      if (addresses.any((a) => a != '127.0.0.1')) break;
-    }
+    await refreshQr(rotate: false);
+    addresses = [
+      result.info!.address!,
+      ...addresses.where((a) => a != result.info!.address),
+    ];
+    notifyListeners();
     status(
       tr(
         'Hotspot ready${result.info!.band == null ? '' : ' (${result.info!.band})'}. The sender scans the QR and connects by itself.',
@@ -570,7 +639,10 @@ class AirLinkController extends ChangeNotifier {
     Object? failure;
     for (final address in candidates) {
       () async {
-        final next = AirLinkClient(qr.peer(address));
+        final next = AirLinkClient(
+          qr.peer(address),
+          nativeSend: nativeSendHook,
+        );
         try {
           final name = await next.pairQr(qr.secret).timeout(cap);
           final catalog = fetchCatalog ? await next.files() : remoteFiles;
@@ -785,6 +857,9 @@ class AirLinkController extends ChangeNotifier {
         name: deviceDisplayName(Platform.localHostname),
         browserPage: await rootBundle.loadString('assets/gateway.html'),
         approvePair: (ip) => approvePair(ip),
+        nativeRegister: NativeTransfer.registerOffer,
+        nativeSync: NativeTransfer.landedRanges,
+        nativeBytes: NativeTransfer.receivedBytes,
         onReceived: (file) {
           status(
             tr(
@@ -986,7 +1061,7 @@ class AirLinkController extends ChangeNotifier {
     notifyListeners();
     AirLinkClient? next;
     try {
-      next = AirLinkClient(PeerLink.parse(link));
+      next = AirLinkClient(PeerLink.parse(link), nativeSend: nativeSendHook);
       status(
         qrToken == null
             ? tr(

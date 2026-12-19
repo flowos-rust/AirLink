@@ -12,7 +12,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(const AirLinkApp(initialize: false));
     await tester.pumpAndSettle();
-    expect(find.text('AirLink 1.3.1'), findsOneWidget);
+    expect(find.text('AirLink 1.3.2'), findsOneWidget);
     expect(find.text('العربية'), findsOneWidget);
     expect(find.text('Send files'), findsOneWidget);
     expect(tester.takeException(), isNull);

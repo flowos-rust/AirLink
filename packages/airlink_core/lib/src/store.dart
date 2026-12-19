@@ -184,6 +184,18 @@ class TransferStore {
     }
   });
 
+  String partialDataPath(String id) => _data(id).path;
+
+  /// Marks chunks fully covered by native-engine landed ranges.
+  Future<void> markRanges(String id, List<(int, int)> ranges) async {
+    final f = offer(id);
+    await completed(id);
+    for (final (start, end) in ranges) {
+      _markLanded(id, f, start, end);
+    }
+    await _persistDone(id);
+  }
+
   FileOffer offer(String id) =>
       _offers[id] ?? (throw const FormatException('Unknown transfer'));
 

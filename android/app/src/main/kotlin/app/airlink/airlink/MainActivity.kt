@@ -32,6 +32,7 @@ class MainActivity : FlutterActivity() {
     private var firebaseBridge: FirebaseBridge? = null
     private var transferBridge: TransferServiceBridge? = null
     private var hotspotBridge: HotspotBridge? = null
+    private var nativeBridge: NativeTransferBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -39,6 +40,7 @@ class MainActivity : FlutterActivity() {
         transferBridge = TransferServiceBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         FileBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         hotspotBridge = HotspotBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        nativeBridge = NativeTransferBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.airlink.airlink/picker")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -231,6 +233,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         hotspotBridge?.dispose()
+        nativeBridge?.dispose()
         transferBridge?.dispose()
         firebaseBridge?.dispose()
         permissionReply?.error("PICKER", "Activity closed", null)

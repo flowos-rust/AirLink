@@ -71,8 +71,19 @@ class PeerLink {
   }
 }
 
+typedef NativeSend =
+    Future<void> Function({
+      required String host,
+      required int port,
+      required String token,
+      required String offerId,
+      required String filePath,
+      required List<(int, int)> segments,
+      required void Function(int sentBytes) onBytes,
+    });
+
 class AirLinkClient {
-  AirLinkClient(this.link) {
+  AirLinkClient(this.link, {this.nativeSend}) {
     // Empty trust store forces every server through certificate pin validation,
     // including certificates that would otherwise be trusted by the OS.
     _http = HttpClient(context: SecurityContext(withTrustedRoots: false))
@@ -87,6 +98,7 @@ class AirLinkClient {
           certificateFingerprint(cert) == link.fingerprint;
   }
   final PeerLink link;
+  final NativeSend? nativeSend;
   late final HttpClient _http;
   String? token;
   bool paused = false;
@@ -385,17 +397,16 @@ class AirLinkClient {
       final segments = _splitSegments(ranges, offer.chunkSizeBytes);
       final baseDone =
           offer.size - ranges.fold<int>(0, (sum, r) => sum + (r.$2 - r.$1));
-      final watch = Stopwatch()..start();
+      final meter = SpeedMeter();
       var sentTotal = 0;
       var activeSegments = 0;
       void report() {
-        final elapsed = watch.elapsedMicroseconds / 1000000;
         onProgress?.call(
           TransferProgress(
             offer.name,
             baseDone + sentTotal,
             offer.size,
-            elapsed <= 0 ? 0 : sentTotal / elapsed,
+            meter.add(sentTotal),
             activeSegments,
           ),
         );
@@ -408,72 +419,97 @@ class AirLinkClient {
       Object? failure;
       try {
         report();
-        await Future.wait([
-          for (final segment in segments)
-            () async {
-              var segmentSent = 0;
-              try {
-                await _withChunkBudget(() async {
-                  activeSegments++;
-                  try {
-                    await _withReceivePause(() async {
-                      final r = await _request(
-                        'PUT',
-                        '/v1/uploads/${offer.id}/stream'
-                            '?offset=${segment.$1}&length=${segment.$2 - segment.$1}',
-                      );
-                      r.contentLength = segment.$2 - segment.$1;
-                      // No double buffering: bytes go straight to the
-                      // socket and flush() is the backpressure signal.
-                      r.bufferOutput = false;
-                      final raf = await file.open();
-                      try {
-                        await raf.setPosition(segment.$1);
-                        var remaining = segment.$2 - segment.$1;
-                        var sinceFlush = 0;
-                        while (remaining > 0) {
-                          if (paused) throw TransferCancelled();
-                          final want = remaining > 256 * 1024
-                              ? 256 * 1024
-                              : remaining;
-                          final data = await raf.read(want);
-                          if (data.isEmpty) {
-                            throw const FileSystemException(
-                              'Source file shrank during transfer',
-                            );
+        final nativePort = (state['nativePort'] as num?)?.toInt();
+        if (nativeSend != null && nativePort != null) {
+          activeSegments = segments.length;
+          var nativeSent = 0;
+          try {
+            await nativeSend!(
+              host: link.uri.host,
+              port: nativePort,
+              token: token ?? '',
+              offerId: offer.id,
+              filePath: file.path,
+              segments: segments,
+              onBytes: (sent) {
+                sentTotal += sent - nativeSent;
+                nativeSent = sent;
+                report();
+              },
+            );
+          } catch (e) {
+            sentTotal -= nativeSent;
+            failure = e;
+          }
+          activeSegments = 0;
+        } else {
+          await Future.wait([
+            for (final segment in segments)
+              () async {
+                var segmentSent = 0;
+                try {
+                  await _withChunkBudget(() async {
+                    activeSegments++;
+                    try {
+                      await _withReceivePause(() async {
+                        final r = await _request(
+                          'PUT',
+                          '/v1/uploads/${offer.id}/stream'
+                              '?offset=${segment.$1}&length=${segment.$2 - segment.$1}',
+                        );
+                        r.contentLength = segment.$2 - segment.$1;
+                        // No double buffering: bytes go straight to the
+                        // socket and flush() is the backpressure signal.
+                        r.bufferOutput = false;
+                        final raf = await file.open();
+                        try {
+                          await raf.setPosition(segment.$1);
+                          var remaining = segment.$2 - segment.$1;
+                          var sinceFlush = 0;
+                          while (remaining > 0) {
+                            if (paused) throw TransferCancelled();
+                            final want = remaining > 256 * 1024
+                                ? 256 * 1024
+                                : remaining;
+                            final data = await raf.read(want);
+                            if (data.isEmpty) {
+                              throw const FileSystemException(
+                                'Source file shrank during transfer',
+                              );
+                            }
+                            r.add(data);
+                            segmentSent += data.length;
+                            sentTotal += data.length;
+                            remaining -= data.length;
+                            sinceFlush += data.length;
+                            if (sinceFlush >= 1024 * 1024) {
+                              sinceFlush = 0;
+                              await r.flush().timeout(
+                                const Duration(seconds: 60),
+                              );
+                              report();
+                            }
                           }
-                          r.add(data);
-                          segmentSent += data.length;
-                          sentTotal += data.length;
-                          remaining -= data.length;
-                          sinceFlush += data.length;
-                          if (sinceFlush >= 1024 * 1024) {
-                            sinceFlush = 0;
-                            await r.flush().timeout(
-                              const Duration(seconds: 60),
-                            );
-                            report();
-                          }
+                        } finally {
+                          await raf.close();
                         }
-                      } finally {
-                        await raf.close();
-                      }
-                      await _jsonResponse(
-                        await r.close().timeout(const Duration(minutes: 5)),
-                      );
-                    });
-                  } finally {
-                    activeSegments--;
-                  }
-                });
-              } catch (e) {
-                // Roll this segment's unsent tail out of the total;
-                // the retry recomputes ranges from receiver state.
-                sentTotal -= segmentSent;
-                failure ??= e;
-              }
-            }(),
-        ]);
+                        await _jsonResponse(
+                          await r.close().timeout(const Duration(minutes: 5)),
+                        );
+                      });
+                    } finally {
+                      activeSegments--;
+                    }
+                  });
+                } catch (e) {
+                  // Roll this segment's unsent tail out of the total;
+                  // the retry recomputes ranges from receiver state.
+                  sentTotal -= segmentSent;
+                  failure ??= e;
+                }
+              }(),
+          ]);
+        }
       } finally {
         timer.cancel();
       }
@@ -482,6 +518,7 @@ class AirLinkClient {
         break;
       }
       final e = failure!;
+      if ('$e'.contains('native unsupported')) break;
       if (e is AirLinkHttpException &&
           (e.statusCode == 400 || e.statusCode == 404)) {
         // Older receiver: no segmented streams. Chunk path below.

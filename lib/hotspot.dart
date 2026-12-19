@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -6,7 +7,7 @@ import 'package:flutter/services.dart';
 /// credentials travel inside the pairing QR, so the sender joins the
 /// network by itself after scanning.
 class HotspotInfo {
-  const HotspotInfo(this.ssid, this.passphrase, {this.band});
+  const HotspotInfo(this.ssid, this.passphrase, {this.band, this.address});
   final String ssid;
   final String? passphrase;
 
@@ -14,6 +15,7 @@ class HotspotInfo {
   /// known. 2.4 GHz caps transfer speed far below 5 GHz, so the UI
   /// shows it instead of letting slowness look unexplained.
   final String? band;
+  final String? address;
 }
 
 /// Outcome of a hotspot start attempt. [failure] is a stable code the
@@ -54,6 +56,16 @@ String hotspotFailureArabic(
   'no_credentials' =>
     'النقطة اشتغلت بس الجهاز ما أعطى اسمها وكلمة سرها. جرّب تاني أو شغّلها يدوياً.',
   'busy' => 'إنشاء نقطة الاتصال جارٍ أصلاً، استنى شوي.',
+  'timeout' =>
+    'الجهاز ما رد على طلب إنشاء النقطة. جرّب تاني، أو شغّل نقطة الاتصال يدوياً من الإعدادات وارجع أكّد.',
+  'unverified' =>
+    'الجهاز قال إن النقطة اشتغلت بس ما ظهرت فعلياً، فما رح أقول جاهزة وهي مش شغالة. شغّلها يدوياً من الإعدادات وارجع أكّد.',
+  'wifi_off' =>
+    'الواي فاي مطفي، ونقطة الاتصال ما بتشتغل بدونه. شغّل الواي فاي وجرّب تاني.',
+  'location_off' =>
+    'الموقع مطفي، وأندرويد بيطلب تشغيله لإنشاء نقطة اتصال على هاد الجهاز. شغّله وجرّب تاني، أو شغّل النقطة يدوياً.',
+  'stopped' =>
+    'نقطة الاتصال وقفت قبل ما تجهز. جرّب تاني أو شغّلها يدوياً من الإعدادات.',
   _ =>
     'ما قدرت أنشئ نقطة اتصال. شغّلها يدوياً من الإعدادات أو وصّل الجهازين على نفس Wi-Fi، وبعدين امسح QR.',
 };
@@ -100,9 +112,9 @@ abstract final class Hotspot {
   static Future<HotspotResult> start() async {
     if (!supported) return const HotspotResult(failure: 'unsupported');
     try {
-      final result = await _channel.invokeMapMethod<String, Object?>(
-        'startHotspot',
-      );
+      final result = await _channel
+          .invokeMapMethod<String, Object?>('startHotspot')
+          .timeout(const Duration(seconds: 45));
       final ssid = result?['ssid'] as String?;
       if (result?['status'] == 'ok' && ssid != null && ssid.isNotEmpty) {
         return HotspotResult(
@@ -110,6 +122,7 @@ abstract final class Hotspot {
             ssid,
             result?['passphrase'] as String?,
             band: result?['band'] as String?,
+            address: result?['address'] as String?,
           ),
         );
       }
@@ -117,6 +130,8 @@ abstract final class Hotspot {
         failure: result?['status'] as String? ?? 'failed',
         reason: result?['reason'],
       );
+    } on TimeoutException {
+      return const HotspotResult(failure: 'timeout');
     } on PlatformException catch (e) {
       return HotspotResult(failure: 'exception', reason: e.code);
     } on MissingPluginException {
@@ -135,6 +150,24 @@ abstract final class Hotspot {
         'permissionState',
       );
       return result?['granted'] as bool?;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Actual system-hotspot state (AP interface + address), used
+  /// when returning from hotspot settings and before any manual
+  /// confirmation. Null address means not actually on.
+  static Future<String?> detectAddress() async {
+    if (!supported) return null;
+    try {
+      final result = await _channel.invokeMapMethod<String, Object?>(
+        'detectHotspot',
+      );
+      if (result?['active'] != true) return null;
+      return result?['address'] as String?;
     } on PlatformException {
       return null;
     } on MissingPluginException {

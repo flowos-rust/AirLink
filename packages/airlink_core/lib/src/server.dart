@@ -8,6 +8,21 @@ import 'store.dart';
 
 typedef PairApproval = Future<bool> Function(String address);
 
+/// Native data-plane hooks injected by the app layer (Android Kotlin
+/// socket engine). Core stays platform-free; without hooks the Dart
+/// TLS stream path is used exactly as before.
+typedef NativeRegister =
+    Future<int?> Function(
+      String offerId,
+      String dataPath,
+      int size,
+      int chunkSize,
+      String token,
+      int alreadyDone,
+    );
+typedef NativeSync = Future<List<(int, int)>> Function(String offerId);
+typedef NativeBytes = Future<int> Function(String offerId);
+
 class SharedFile {
   SharedFile(this.offer, this.file, {this.digestFuture});
   // Mutable: a file is selectable and sendable before its hash is
@@ -36,6 +51,9 @@ class AirLinkServer {
     this.onReceived,
     this.onProgress,
     this.onIncoming,
+    this.nativeRegister,
+    this.nativeSync,
+    this.nativeBytes,
   });
   final Identity identity;
   final TransferStore store;
@@ -44,6 +62,11 @@ class AirLinkServer {
   final void Function(File file)? onReceived;
   final void Function(TransferProgress progress)? onProgress;
   final void Function(IncomingTransfer transfer)? onIncoming;
+  final NativeRegister? nativeRegister;
+  final NativeSync? nativeSync;
+  final NativeBytes? nativeBytes;
+  final SpeedMeter _speedMeter = SpeedMeter();
+  Timer? _nativePoll;
   _IncomingBatch? _incoming;
 
   final Map<String, Stopwatch> _receiveTimers = {};
@@ -266,9 +289,40 @@ class AirLinkServer {
         status != IncomingFileStatus.complete) {
       batch.status = IncomingBatchStatus.receiving;
     }
-    batch.speed = speed.isFinite ? max(0.0, speed) : 0;
+    // Aggregate rolling speed across every file, never one file's
+    // cumulative average overwriting the batch (that displayed
+    // 256 KB/s while ~1.4 MB/s was actually landing).
+    final totalDone = batch.files.values.fold<int>(0, (sum, f) => sum + f.done);
+    batch.speed = _speedMeter.add(totalDone);
     batch.updatedAt = DateTime.now();
     _emitIncoming(batch);
+  }
+
+  void _startNativePoll(_IncomingBatch batch) {
+    _nativePoll?.cancel();
+    _nativePoll = Timer.periodic(const Duration(milliseconds: 500), (_) async {
+      if (!identical(_incoming, batch) ||
+          batch.status != IncomingBatchStatus.receiving ||
+          nativeBytes == null) {
+        _nativePoll?.cancel();
+        return;
+      }
+      for (final f in batch.files.values) {
+        if (f.status != IncomingFileStatus.receiving) continue;
+        try {
+          final bytes = await nativeBytes!(f.offer.id);
+          if (bytes > f.done) {
+            _receivedBytes[f.offer.id] = bytes;
+            _incomingUpdate(
+              batch,
+              f.offer,
+              bytes,
+              IncomingFileStatus.receiving,
+            );
+          }
+        } catch (_) {}
+      }
+    });
   }
 
   Future<void> _handle(HttpRequest r) async {
@@ -566,6 +620,11 @@ class AirLinkServer {
           _owners[f.id] = token;
         }
         await store.prepare(f);
+        if (nativeSync != null) {
+          try {
+            await store.markRanges(f.id, await nativeSync!(f.id));
+          } catch (_) {}
+        }
         _owners[f.id] = token;
         final completed = await store.completed(f.id);
         _receiveTimers[f.id] = Stopwatch()..start();
@@ -580,11 +639,28 @@ class AirLinkServer {
           _resumeBytes[f.id]!,
           IncomingFileStatus.receiving,
         );
+        int? nativePort;
+        if (nativeRegister != null) {
+          try {
+            nativePort = await nativeRegister!(
+              f.id,
+              store.partialDataPath(f.id),
+              f.size,
+              f.chunkSizeBytes,
+              token,
+              _resumeBytes[f.id] ?? 0,
+            );
+          } catch (_) {
+            nativePort = null;
+          }
+          if (nativePort != null) _startNativePoll(batch);
+        }
         _json(r, {
           'id': f.id,
           'completed': completed,
           'complete': false,
           'contiguousBytes': await store.contiguousBytes(f.id),
+          'nativePort': ?nativePort,
         });
         return;
       }
@@ -619,6 +695,11 @@ class AirLinkServer {
           if (already != null) {
             _json(r, {'saved': already});
             return;
+          }
+          if (nativeSync != null) {
+            try {
+              await store.markRanges(id, await nativeSync!(id));
+            } catch (_) {}
           }
           final offer = store.offer(id);
           _incomingUpdate(
