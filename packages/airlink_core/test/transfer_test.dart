@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -33,6 +34,7 @@ void main() {
   });
   test('adaptive window is bounded and backs off on failure', () {
     final w = AdaptiveWindow();
+    expect(w.workers, 4, reason: 'starts at the chunk budget');
     for (var i = 1; i < 40; i++) {
       w.sample(i * 100);
       expect(w.workers, inInclusiveRange(1, 4));
@@ -40,11 +42,42 @@ void main() {
     w.sample(0, failed: true);
     expect(w.workers, lessThanOrEqualTo(2));
   });
+  test('chunk retries only for transient failures', () {
+    expect(
+      isRetryableTransferError(
+        AirLinkHttpException('Chunk already in flight', 400),
+      ),
+      isTrue,
+    );
+    expect(
+      isRetryableTransferError(AirLinkHttpException('Receiver busy', 429)),
+      isTrue,
+    );
+    expect(
+      isRetryableTransferError(
+        AirLinkHttpException('Transfer interrupted. Retry to resume.', 500),
+      ),
+      isTrue,
+    );
+    expect(isRetryableTransferError(const SocketException('reset')), isTrue);
+    expect(isRetryableTransferError(TimeoutException('slow')), isTrue);
+    expect(
+      isRetryableTransferError(AirLinkHttpException('Pair first', 401)),
+      isFalse,
+    );
+    expect(
+      isRetryableTransferError(
+        AirLinkHttpException('Storage unavailable', 507),
+      ),
+      isFalse,
+    );
+    expect(isRetryableTransferError(TransferCancelled()), isFalse);
+  });
   test(
     'storage quota and actual free space are enforced before receipt',
     () async {
       final f = FileOffer(name: 'space.bin', size: 10, digest: '1' * 64);
-      final quota = TransferStore(Directory('${temp.path}/quota'), quota: 19);
+      final quota = TransferStore(Directory('${temp.path}/quota'), quota: 9);
       await quota.initialize();
       await expectLater(quota.prepare(f), throwsA(isA<FileSystemException>()));
       final disk = TransferStore(
@@ -279,4 +312,259 @@ void main() {
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );
+
+  test(
+    'QR pairing needs no receiver approval; browser code still does',
+    () async {
+      final server = AirLinkServer(
+        identity: identity,
+        store: TransferStore(Directory('${temp.path}/no-approval')),
+        name: 'Receiver',
+        approvePair: (_) async => false,
+      );
+      await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+      final client = AirLinkClient(
+        PeerLink(
+          Uri.parse('https://127.0.0.1:${server.port}'),
+          identity.fingerprint,
+        ),
+      );
+      addTearDown(() async {
+        client.close();
+        await server.close();
+      });
+      // Scanning the fresh QR is the consent.
+      expect(await client.pairQr(server.qrSecret), 'Receiver');
+      // A typed code can come from anyone who saw it: still gated.
+      await expectLater(
+        client.pair(server.code),
+        throwsA(isA<HttpException>()),
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 1)),
+  );
+
+  test(
+    'deferred digest: chunks move before hashing finishes, finish verifies',
+    () async {
+      final events = <IncomingTransfer>[];
+      final server = AirLinkServer(
+        identity: identity,
+        store: TransferStore(Directory('${temp.path}/deferred')),
+        name: 'Receiver',
+        approvePair: (_) async => false,
+        onIncoming: events.add,
+      );
+      await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+      final client = AirLinkClient(
+        PeerLink(
+          Uri.parse('https://127.0.0.1:${server.port}'),
+          identity.fingerprint,
+        ),
+      );
+      addTearDown(() async {
+        client.close();
+        await server.close();
+      });
+      await client.pairQr(server.qrSecret);
+      final bytes = List<int>.generate(300000, (i) => i % 251);
+      final source = File('${temp.path}/deferred.bin');
+      await source.writeAsBytes(bytes);
+      final offer = FileOffer(
+        name: 'deferred.bin',
+        size: bytes.length,
+        digest: '',
+        id: randomOfferId(),
+      );
+      await client.announceUploads([offer], 'Sender');
+      final digest = Completer<String>();
+      final upload = client.upload(source, offer, digestFuture: digest.future);
+      // Bytes arrive while the digest is still unknown.
+      for (var i = 0; i < 100; i++) {
+        if (events.isNotEmpty && events.last.done == bytes.length) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(events.last.done, bytes.length);
+      expect(events.last.completed, 0);
+      digest.complete(sha256.convert(bytes).toString());
+      await upload;
+      expect(events.last.completed, 1);
+      expect(
+        await File('${temp.path}/deferred/deferred.bin').readAsBytes(),
+        bytes,
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 1)),
+  );
+
+  test('stale QR token is refused by name, never by approval', () async {
+    var approvals = 0;
+    final server = AirLinkServer(
+      identity: identity,
+      store: TransferStore(Directory('${temp.path}/stale-qr')),
+      name: 'Receiver',
+      approvePair: (_) async {
+        approvals++;
+        return true;
+      },
+    );
+    await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+    final client = AirLinkClient(
+      PeerLink(
+        Uri.parse('https://127.0.0.1:${server.port}'),
+        identity.fingerprint,
+      ),
+    );
+    addTearDown(() async {
+      client.close();
+      await server.close();
+    });
+    await expectLater(
+      client.pairQr('stale-secret'),
+      throwsA(
+        isA<AirLinkHttpException>().having(
+          (e) => e.message,
+          'message',
+          contains('QR token mismatch'),
+        ),
+      ),
+    );
+    expect(approvals, 0, reason: 'QR flow must never prompt approval');
+  });
+
+  test('streamed upload resumes from contiguous bytes after restart', () async {
+    final root = Directory('${temp.path}/stream-resume');
+    var store = TransferStore(root);
+    await store.initialize();
+    final bytes = List<int>.generate(100000, (i) => i % 249);
+    final offer = FileOffer(
+      name: 'stream.bin',
+      size: bytes.length,
+      digest: sha256.convert(bytes).toString(),
+    );
+    await store.prepare(offer);
+    final landed = await store.writeStream(
+      offer.id,
+      0,
+      Stream.fromIterable([bytes.sublist(0, 40000)]),
+    );
+    expect(landed, 40000);
+    // Restart: the resume offset survives, no chunk files involved.
+    store = TransferStore(root);
+    await store.initialize();
+    expect(await store.contiguousBytes(offer.id), 40000);
+    await store.writeStream(
+      offer.id,
+      40000,
+      Stream.fromIterable([bytes.sublist(40000)]),
+    );
+    final output = await store.finish(offer.id);
+    expect(await output.readAsBytes(), bytes);
+  });
+
+  test('parallel segment streams land out of order and finish', () async {
+    final root = Directory('${temp.path}/segments');
+    final store = TransferStore(root);
+    await store.initialize();
+    // 40 MiB at 8 MiB chunks: five chunks, segments split them.
+    final bytes = List<int>.generate(
+      40 * 1024 * 1024,
+      (i) => (i * 7 + i ~/ 1024) % 251,
+    );
+    final offer = FileOffer(
+      name: 'segments.bin',
+      size: bytes.length,
+      digest: sha256.convert(bytes).toString(),
+    );
+    await store.prepare(offer);
+    Stream<List<int>> pieces(int start, int end) async* {
+      var at = start;
+      while (at < end) {
+        final next = at + 65536 > end ? end : at + 65536;
+        yield bytes.sublist(at, next);
+        at = next;
+      }
+    }
+
+    final mib = 1024 * 1024;
+    await Future.wait([
+      store.writeStream(
+        offer.id,
+        24 * mib,
+        pieces(24 * mib, 40 * mib),
+        length: 16 * mib,
+      ),
+      store.writeStream(offer.id, 0, pieces(0, 16 * mib), length: 16 * mib),
+      store.writeStream(
+        offer.id,
+        16 * mib,
+        pieces(16 * mib, 24 * mib),
+        length: 8 * mib,
+      ),
+    ]);
+    expect((await store.completed(offer.id)).length, offer.chunks);
+    final output = await store.finish(offer.id);
+    expect(await hashFile(output.path), offer.digest);
+  });
+
+  test('offer chunk size rides the wire; legacy offers keep 2 MiB', () {
+    final fresh = FileOffer(name: 'a.bin', size: 10, digest: '1' * 64);
+    expect(fresh.chunkSizeBytes, 8 * 1024 * 1024);
+    expect(FileOffer.fromJson(fresh.toJson()).chunkSizeBytes, 8 * 1024 * 1024);
+    final legacy = FileOffer.fromJson({
+      'id': fresh.id,
+      'name': 'a.bin',
+      'size': 10,
+      'sha256': '1' * 64,
+      'chunkSize': 2 * 1024 * 1024,
+    });
+    expect(legacy.chunkSizeBytes, 2 * 1024 * 1024);
+    expect(legacy.lengthOf(0), 10);
+  });
+
+  test('three files upload concurrently under one chunk budget', () async {
+    final server = AirLinkServer(
+      identity: identity,
+      store: TransferStore(Directory('${temp.path}/concurrent')),
+      name: 'Receiver',
+      approvePair: (_) async => false,
+    );
+    await server.start(port: 0, address: InternetAddress.loopbackIPv4);
+    final client = AirLinkClient(
+      PeerLink(
+        Uri.parse('https://127.0.0.1:${server.port}'),
+        identity.fingerprint,
+      ),
+    );
+    addTearDown(() async {
+      client.close();
+      await server.close();
+    });
+    await client.pairQr(server.qrSecret);
+    final offers = <FileOffer>[];
+    final sources = <File>[];
+    for (var f = 0; f < 3; f++) {
+      final bytes = List<int>.generate(2500000, (i) => (i + f) % 253);
+      final source = File('${temp.path}/concurrent-$f.bin');
+      await source.writeAsBytes(bytes);
+      sources.add(source);
+      offers.add(
+        FileOffer(
+          name: 'concurrent-$f.bin',
+          size: bytes.length,
+          digest: sha256.convert(bytes).toString(),
+        ),
+      );
+    }
+    await client.announceUploads(offers, 'Sender');
+    await Future.wait([
+      for (var f = 0; f < 3; f++) client.upload(sources[f], offers[f]),
+    ]);
+    for (var f = 0; f < 3; f++) {
+      expect(
+        await File('${temp.path}/concurrent/concurrent-$f.bin').length(),
+        2500000,
+      );
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

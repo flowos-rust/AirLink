@@ -26,7 +26,8 @@ Future<void> main(List<String> args) async {
       1024 * 1024,
       (i) => (i * 31 + i ~/ 256) % 256,
     );
-    for (var i = 0; i < 64; i++) {
+    final mib = args.length > 1 ? int.parse(args[1]) : 64;
+    for (var i = 0; i < mib; i++) {
       sink.add(block);
       await sink.flush();
     }
@@ -45,13 +46,13 @@ Future<void> main(List<String> args) async {
     final digest = await hashFile('${store.root.path}/sample.bin');
     final result = {
       'environment':
-          'Windows loopback TLS; same machine, synthetic 64 MiB file; not Wi-Fi or phone speed',
+          'loopback TLS; same machine, synthetic file; not Wi-Fi or phone speed',
       'tls_intercepted_by_test_pc_norton':
           link.fingerprint != identity.fingerprint,
       'bytes': offer.size,
       'seconds': watch.elapsedMicroseconds / 1000000,
       'MiB_per_second_including_final_SHA256':
-          64 / (watch.elapsedMicroseconds / 1000000),
+          mib / (watch.elapsedMicroseconds / 1000000),
       'rss_before_bytes': rssBefore,
       'rss_after_bytes': ProcessInfo.currentRss,
       'peak_rss_bytes': ProcessInfo.maxRss,

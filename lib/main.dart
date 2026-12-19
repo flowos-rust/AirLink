@@ -11,9 +11,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'receiver_qr.dart';
 import 'controller.dart';
+import 'hotspot.dart';
 import 'airlink_picker.dart';
 import 'app_services.dart';
 import 'ads.dart';
+import 'file_actions.dart';
+import 'local_data.dart';
 
 const neon = Color(0xFFB2FF40),
     ink = Color(0xFF080B08),
@@ -21,6 +24,7 @@ const neon = Color(0xFFB2FF40),
     muted = Color(0xFFA4AF9D);
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FileActions.installNativeHash();
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
     unawaited(
@@ -44,17 +48,26 @@ class AirLinkApp extends StatefulWidget {
   State<AirLinkApp> createState() => _AirLinkAppState();
 }
 
-class _AirLinkAppState extends State<AirLinkApp> {
+class _AirLinkAppState extends State<AirLinkApp> with WidgetsBindingObserver {
   final c = AirLinkController();
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.initialize) unawaited(c.initialize());
     if (widget.initialize) unawaited(AppServices.instance.initialize());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(c.onAppResumed());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     c.dispose();
     super.dispose();
   }
@@ -140,8 +153,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             title: Text(tr('Allow this device?', 'السماح لهذا الجهاز؟')),
             content: Text(
               tr(
-                'A device at $ip scanned your QR or entered your browser code. Allow this device?',
-                'مسح جهاز بعنوان $ip رمزك أو أدخل رمز المتصفح. هل تسمح لهذا الجهاز؟',
+                'A device at $ip entered your browser code. Allow this device?',
+                'أدخل جهاز بعنوان $ip رمز المتصفح. هل تسمح لهذا الجهاز؟',
               ),
             ),
             actions: [
@@ -185,8 +198,12 @@ class _AirLinkHomeState extends State<AirLinkHome> {
       MaterialPageRoute(builder: (_) => ScanReceiverPage(arabic: c.arabic)),
     );
     if (payload == null || !mounted) return;
+    // Immediate feedback: scanning is the go signal, no dead wait
+    // and no approval tap on the receiver.
+    c.status(tr('Connecting and starting…', 'جارٍ الاتصال والبدء…'));
+    if (c.selected.isNotEmpty) c.go(3);
     try {
-      await c.connectQr(payload);
+      await c.connectQr(payload, fetchCatalog: c.selected.isEmpty);
       if (c.selected.isNotEmpty) await c.transfer();
     } catch (e) {
       if (mounted) {
@@ -637,18 +654,155 @@ class _AirLinkHomeState extends State<AirLinkHome> {
           onPressed: c.busy ? null : () => connect(),
           child: Text(tr('Scan another receiver', 'مسح رمز مستقبِل آخر')),
         ),
+      if (c.needsNetworkHelp) networkHelp(),
     ],
   );
+
+  /// Fallback when the automatic hotspot could not be created or
+  /// joined (permission denied, OEM refusal, old Android). Say so
+  /// plainly, with the exact manual steps and a button into system
+  /// settings, instead of a bare connection error.
+  Widget networkHelp() => Column(
+    children: [
+      const SizedBox(height: 16),
+      card(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            badge(
+              Icons.wifi_tethering,
+              tr('NO SHARED NETWORK?', 'ما في شبكة مشتركة؟'),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              tr(
+                'AirLink could not turn the hotspot on here. Open the system hotspot settings, turn it on manually, come back and confirm — only then does the QR appear. The sender joins that hotspot, then scans.',
+                'AirLink ما قدر يشغّل نقطة الاتصال هون. افتح إعدادات نقطة اتصال النظام، شغّلها يدوياً، ارجع وأكّد — وبس وقتها بيظهر QR. المرسِل بيتصل على النقطة وبعدين بيمسح.',
+              ),
+              style: const TextStyle(color: muted, height: 1.6),
+            ),
+            if (FileActions.canOpenHotspotSettings) ...[
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(c.openManualHotspotSettings()),
+                icon: const AirIcon(Icons.settings),
+                label: Text(
+                  tr('Open hotspot settings', 'افتح إعدادات نقطة الاتصال'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    ],
+  );
+
+  /// Hotspot state is always visible on Receive, with the button
+  /// that (re)triggers the permission request. Nothing silent.
+  Widget hotspotCard() {
+    final state = c.hotspotState;
+    final (icon, label) = switch (state) {
+      HotspotState.ready => (
+        Icons.wifi_tethering,
+        tr(
+          'Hotspot ready${c.hotspotInfo?.band == null ? '' : ' · ${c.hotspotInfo!.band}'} · ${c.hotspotInfo?.ssid ?? ''}',
+          'نقطة الاتصال جاهزة${c.hotspotInfo?.band == null ? '' : ' · ${c.hotspotInfo!.band}'} · ${c.hotspotInfo?.ssid ?? ''}',
+        ),
+      ),
+      HotspotState.starting => (
+        Icons.wifi_tethering,
+        tr('Creating hotspot…', 'جارٍ إنشاء نقطة الاتصال…'),
+      ),
+      HotspotState.failed => (
+        Icons.wifi_off,
+        c.hotspotFailure ?? tr('Hotspot failed.', 'فشل إنشاء نقطة الاتصال.'),
+      ),
+      HotspotState.idle => (
+        Icons.wifi_tethering,
+        tr(
+          'Hotspot not created yet. AirLink needs the nearby-devices permission to create it.',
+          'نقطة الاتصال لسا ما انعملت. AirLink بده صلاحية الأجهزة القريبة حتى ينشئها.',
+        ),
+      ),
+    };
+    return card(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          badge(icon, label),
+          const SizedBox(height: 8),
+          Text(
+            hotspotPermissionLabel(
+              c.hotspotPermissionGranted,
+              arabic: c.arabic,
+            ),
+            style: const TextStyle(color: muted, height: 1.5),
+          ),
+          if (!c.qrVisible) ...[
+            const SizedBox(height: 12),
+            Text(
+              tr(
+                'AirLink transfers through a hotspot this device creates. Press Agree to turn it on — Android will ask for the nearby-devices permission first. The QR appears only after the hotspot is on.',
+                'AirLink بينقل عبر نقطة اتصال بينشئها هاد الجهاز. اضغط موافق لتشغيلها — أندرويد رح يطلب صلاحية الأجهزة القريبة أولاً. رمز QR بيظهر بس بعد ما تشتغل النقطة.',
+              ),
+              style: const TextStyle(color: muted, height: 1.6),
+            ),
+            const SizedBox(height: 14),
+            FilledButton.icon(
+              onPressed: state == HotspotState.starting
+                  ? null
+                  : () => unawaited(c.ensureHotspot()),
+              icon: const AirIcon(Icons.wifi_tethering),
+              label: Text(
+                tr('Agree — turn on hotspot', 'موافق — شغّل نقطة الاتصال'),
+              ),
+            ),
+            if (state == HotspotState.failed) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: FileActions.canOpenHotspotSettings
+                    ? () => unawaited(c.openManualHotspotSettings())
+                    : null,
+                icon: const AirIcon(Icons.settings),
+                label: Text(
+                  tr(
+                    'Open system hotspot settings',
+                    'افتح إعدادات نقطة اتصال النظام',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: c.confirmManualHotspot,
+                icon: const AirIcon(Icons.check_circle_outline),
+                label: Text(
+                  tr(
+                    'I turned it on manually — show QR',
+                    'شغّلتها يدوياً — أظهر QR',
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget receive() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       heading(
         tr('Ready to receive.', 'جاهز للاستقبال.'),
         tr(
-          'The sender selects files, then scans this QR. Keep both devices on the same Wi-Fi or hotspot.',
-          'المرسِل يحدد الملفات ثم يمسح هذا الرمز. وصّل الجهازين بنفس شبكة Wi-Fi أو نقطة الاتصال.',
+          'The sender selects files, then scans this QR. AirLink creates a hotspot here and the sender joins it by itself; scanning starts the send at once.',
+          'المرسِل يحدد الملفات ثم يمسح هاد الرمز. AirLink بينشئ نقطة اتصال هون والمرسِل بيتصل عليها لحاله، والمسح بيبدأ الإرسال فوراً.',
         ),
       ),
+      hotspotCard(),
+      const SizedBox(height: 16),
+      if (c.needsNetworkHelp && c.hotspotState == HotspotState.failed)
+        networkHelp(),
       if (c.server == null)
         FilledButton.icon(
           onPressed: c.starting || !c.ready ? null : c.host,
@@ -661,7 +815,23 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             children: [
               badge(Icons.lock_outline, tr('TLS ENCRYPTED', 'اتصال مشفّر')),
               const SizedBox(height: 24),
-              ReceiverQr(data: c.pairingQr),
+              if (!c.qrVisible)
+                Column(
+                  children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 14),
+                    Text(
+                      tr(
+                        'The QR appears only after the hotspot is on. Press Agree above first.',
+                        'رمز QR بيظهر بس بعد ما تشتغل نقطة الاتصال. اضغط موافق فوق أولاً.',
+                      ),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: muted, height: 1.6),
+                    ),
+                  ],
+                )
+              else
+                ReceiverQr(data: c.pairingQr),
               const SizedBox(height: 18),
               Text(
                 tr('The sender scans this code', 'المرسِل يمسح هذا الرمز'),
@@ -678,8 +848,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
               ),
               Text(
                 tr(
-                  'Approve the sender here when prompted. Keep AirLink open during the transfer.',
-                  'وافق على المرسِل هنا عند ظهور الطلب، وأبقِ AirLink مفتوحًا أثناء النقل.',
+                  'No approval needed: scanning this QR is the consent. Keep AirLink open during the transfer.',
+                  'ما في موافقة: مسح هاد الرمز هو الموافقة، والإرسال بيبدأ فوراً. أبقِ AirLink مفتوحاً أثناء النقل.',
                 ),
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: muted, fontSize: 13, height: 1.6),
@@ -687,7 +857,7 @@ class _AirLinkHomeState extends State<AirLinkHome> {
             ],
           ),
         ),
-      if (c.server != null)
+      if (c.server != null && c.qrVisible)
         ExpansionTile(
           title: Text(tr('Browser compatibility', 'التوافق مع المتصفح')),
           trailing: const AirIcon(Icons.arrow_drop_down),
@@ -892,6 +1062,16 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                   ),
                 ],
               ),
+              if (c.hotspotInfo != null) ...[
+                const SizedBox(height: 14),
+                Text(
+                  '${c.hotspotInfo!.ssid}'
+                  '${c.hotspotInfo!.band == null ? '' : ' · ${c.hotspotInfo!.band}'}'
+                  '${c.hotspotInfo!.address == null ? '' : ' · ${c.hotspotInfo!.address}'}'
+                  ' · ${tr('instant aggregate speed', 'سرعة لحظية مجمّعة')}',
+                  style: const TextStyle(color: muted, fontSize: 13),
+                ),
+              ],
               const SizedBox(height: 22),
               Wrap(
                 spacing: 12,
@@ -1050,96 +1230,532 @@ class _AirLinkHomeState extends State<AirLinkHome> {
     );
   }
 
-  Widget activity() => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      if (!c.busy && c.incoming != null)
-        incomingView(c.incoming!)
-      else
-        heading(
-          tr('In motion.', 'ملفاتك في الطريق.'),
+  String limitLabel(int bytes) => '${bytes ~/ gib} ${tr('GiB', 'غيغابايت')}';
+
+  Future<void> runFileAction(Future<bool> Function() action) async {
+    if (await action() || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
           tr(
-            'Real speed. Verified files. Resume when you reconnect.',
-            'سرعة فعلية. ملفات موثّقة. استئناف عند إعادة الاتصال.',
+            'No app on this device could open that file, or it is no longer there.',
+            'لا يوجد تطبيق على هذا الجهاز يفتح هذا الملف، أو أنه لم يعد موجودًا.',
           ),
         ),
-      if (c.busy || c.incoming == null)
-        if (c.progress case final progress?)
-          card(
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  progress.name,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 22),
-                LinearProgressIndicator(
-                  value: progress.fraction,
-                  minHeight: 8,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  '${(progress.fraction * 100).toStringAsFixed(0)}% · ${size(progress.done)} / ${size(progress.total)}',
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '${size(progress.bytesPerSecond)}/s · ${progress.remaining?.inSeconds ?? '—'} ${tr('s left', 'ثانية متبقية')} · ${progress.workers} ${tr('connections', 'اتصالات')}',
-                  style: const TextStyle(color: neon),
-                ),
-                const SizedBox(height: 18),
-                if (c.busy)
-                  OutlinedButton.icon(
-                    onPressed: c.pause,
-                    icon: const AirIcon(Icons.pause),
-                    label: Text(tr('Pause', 'إيقاف مؤقت')),
-                  )
-                else
-                  Text(
-                    tr(
-                      'Send or download the same file again to resume.',
-                      'أرسل أو نزّل نفس الملف مجددًا للاستئناف.',
-                    ),
-                  ),
-              ],
-            ),
-          ),
-      const SizedBox(height: 28),
-      Text(
-        tr('Transfer history', 'سجل النقل'),
-        style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w600),
       ),
-      const SizedBox(height: 16),
-      if (c.history.isEmpty)
+    );
+    await c.refreshReceivedFiles();
+  }
+
+  Widget fileActionButtons(String path) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      IconButton(
+        tooltip: tr('Open', 'فتح'),
+        onPressed: () => runFileAction(() => FileActions.open(path)),
+        icon: const AirIcon(Icons.open_in_new, size: 19),
+      ),
+      if (FileActions.canShare)
+        IconButton(
+          tooltip: tr('Share', 'مشاركة'),
+          onPressed: () => runFileAction(() => FileActions.share(path)),
+          icon: const AirIcon(Icons.share_outlined, size: 19),
+        ),
+    ],
+  );
+
+  /// What is actually in the received folder now, not what history remembers.
+  Widget receivedSection() {
+    final files = c.receivedFiles;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                tr('Received files', 'الملفات المستلمة'),
+                style: const TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: tr('Refresh received files', 'تحديث الملفات المستلمة'),
+              onPressed: () => unawaited(c.refreshReceivedFiles()),
+              icon: const AirIcon(Icons.refresh, size: 19),
+            ),
+          ],
+        ),
         Text(
           tr(
-            'A fresh start. Completed transfers appear here.',
-            'بداية جديدة. ستظهر عمليات النقل المكتملة هنا.',
+            'Saved in the AirLink Received folder:',
+            'محفوظة في مجلد AirLink Received:',
           ),
           style: const TextStyle(color: muted),
         ),
-      ...c.history.map(
-        (h) => ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: AirIcon(
-            h['direction'] == 'sent' ? Icons.north_east : Icons.south_west,
-            color: neon,
-          ),
-          title: Text('${h['name']}'),
-          subtitle: Text(
-            '${h['time']}\n${h['path']}',
-            style: const TextStyle(fontSize: 12),
-          ),
-          isThreeLine: true,
-          trailing: const AirIcon(Icons.verified_outlined, size: 18),
+        const SizedBox(height: 4),
+        SelectableText(
+          c.store?.root.path ?? '…',
+          style: const TextStyle(fontSize: 12, color: muted),
         ),
+        if (FileActions.canOpenFolder && c.store != null)
+          TextButton.icon(
+            onPressed: () =>
+                runFileAction(() => FileActions.openFolder(c.store!.root.path)),
+            icon: const AirIcon(Icons.folder_open, size: 18),
+            label: Text(tr('Open folder', 'فتح المجلد')),
+          ),
+        const SizedBox(height: 10),
+        if (files.isEmpty)
+          Text(
+            tr(
+              'Nothing received yet. Files you receive stay here until you delete them.',
+              'لا شيء مستلم بعد. تبقى الملفات المستلمة هنا حتى تحذفها.',
+            ),
+            style: const TextStyle(color: muted),
+          ),
+        ...files
+            .take(100)
+            .map(
+              (file) => ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const AirIcon(
+                  Icons.insert_drive_file_outlined,
+                  color: neon,
+                ),
+                title: Text(
+                  file.relativePath,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  '${size(file.size)} · ${formatHistoryTime(file.modified)}',
+                ),
+                trailing: fileActionButtons(file.path),
+                onTap: () => runFileAction(() => FileActions.open(file.path)),
+              ),
+            ),
+        if (files.length > 100)
+          Text(
+            tr(
+              'Showing the 100 newest of ${files.length} files.',
+              'يُعرض أحدث 100 من ${files.length} ملفًا.',
+            ),
+            style: const TextStyle(color: muted),
+          ),
+      ],
+    );
+  }
+
+  Future<void> confirmClearHistory() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tr('Clear transfer history?', 'مسح سجل النقل؟')),
+        content: Text(
+          tr(
+            'Only this local list is forgotten. Received files stay on this device.',
+            'يُنسى هذا السجل المحلي فقط. تبقى الملفات المستلمة على هذا الجهاز.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(tr('Keep history', 'الاحتفاظ بالسجل')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(tr('Clear history', 'مسح السجل')),
+          ),
+        ],
       ),
-    ],
-  );
+    );
+    if (confirmed == true) await c.clearHistory();
+  }
+
+  /// Resumes one stored queue after a *fresh* scan. This deliberately does
+  /// not use [connect], whose auto-transfer would send whatever is selected
+  /// now; [AirLinkController.resumeQueueWithQr] checks the QR fingerprint
+  /// against the queue, pairs by the scan itself, then moves only that
+  /// queue's pending files. Nothing stored can reconnect by itself.
+  Future<void> resumeStoredQueue(ResumeQueue queue) async {
+    if (c.busy) return;
+    try {
+      if (c.canResumeQueue(queue)) {
+        await c.resumeQueue(queue.id);
+      } else {
+        if (!ScanReceiverPage.supported) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                tr(
+                  'Camera scanning is available on Android, iPhone and Mac, so this device cannot re-pair to resume the queue.',
+                  'مسح الكاميرا متاح على أندرويد وآيفون وماك، لذا لا يستطيع هذا الجهاز إعادة الاقتران لاستئناف القائمة.',
+                ),
+              ),
+            ),
+          );
+          return;
+        }
+        final payload = await Navigator.push<String>(
+          context,
+          MaterialPageRoute(builder: (_) => ScanReceiverPage(arabic: c.arabic)),
+        );
+        if (payload == null || !mounted) return;
+        await c.resumeQueueWithQr(queue.id, payload);
+      }
+    } catch (e) {
+      // StateError here already carries a localised status (wrong device,
+      // files gone, peer no longer sharing); anything else is described.
+      if (e is! StateError) c.status(c.describeError(e));
+      if (mounted && c.message.isNotEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(c.message)));
+      }
+    } finally {
+      await c.refreshResumeQueues();
+      await c.refreshReceivedFiles();
+    }
+  }
+
+  Future<void> confirmCancelResumeQueue(ResumeQueue queue) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          tr('Forget this resume queue?', 'نسيان قائمة الاستئناف هذه؟'),
+        ),
+        content: Text(
+          tr(
+            'Only the stored queue metadata is removed. Partial chunks and received files stay on this device, so sending the same files again can still reuse them.',
+            'تُزال بيانات القائمة المحفوظة فقط. تبقى الأجزاء الجزئية والملفات المستلمة على هذا الجهاز، لذا يمكن أن يعيد إرسال الملفات نفسها استخدامها.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(tr('Keep queue', 'الاحتفاظ بالقائمة')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(tr('Forget queue', 'نسيان القائمة')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await c.cancelResumeQueue(queue.id);
+  }
+
+  /// Unfinished queues remembered across a kill or restart. Metadata only:
+  /// no QR secret or session token is stored, so there is no auto-resume.
+  Widget resumeSection() {
+    final queues = c.resumeQueues.reversed.toList();
+    if (queues.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          tr('Unfinished transfers', 'عمليات نقل غير مكتملة'),
+          style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          tr(
+            'Remembered on this device only, without any pairing secret. Resuming always needs a fresh QR scan.',
+            'محفوظة على هذا الجهاز فقط، دون أي سر اقتران. يحتاج الاستئناف دائمًا مسح QR جديدًا.',
+          ),
+          style: const TextStyle(color: muted),
+        ),
+        const SizedBox(height: 12),
+        ...queues.map((queue) {
+          final incoming = queue.kind == ResumeQueueKind.incoming;
+          final title = switch (queue.kind) {
+            ResumeQueueKind.outgoing => tr('Sending', 'إرسال'),
+            ResumeQueueKind.download => tr('Downloading', 'تنزيل'),
+            ResumeQueueKind.incoming => tr('Receiving', 'استقبال'),
+          };
+          final pending = queue.pendingItems.length;
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: card(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    queue.peerName == null || queue.peerName!.isEmpty
+                        ? title
+                        : '$title · ${queue.peerName}',
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    tr(
+                      '$pending pending · ${queue.completedCount} completed · ${size(queue.pendingBytes)} left · ${formatHistoryTime(queue.updatedAt)}',
+                      '$pending معلّقة · ${queue.completedCount} مكتملة · تبقّى ${size(queue.pendingBytes)} · ${formatHistoryTime(queue.updatedAt)}',
+                    ),
+                    style: const TextStyle(color: muted),
+                  ),
+                  const SizedBox(height: 10),
+                  ...queue.items
+                      .take(20)
+                      .map(
+                        (item) => Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Row(
+                            children: [
+                              AirIcon(
+                                item.isComplete
+                                    ? Icons.verified_outlined
+                                    : Icons.history,
+                                size: 17,
+                                color: item.isComplete ? neon : muted,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  item.offer.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              Text(
+                                item.isComplete
+                                    ? tr('completed', 'مكتمل')
+                                    : tr('pending', 'معلّق'),
+                                style: const TextStyle(
+                                  color: muted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  if (queue.items.length > 20)
+                    Text(
+                      tr(
+                        '…and ${queue.items.length - 20} more files.',
+                        '…و${queue.items.length - 20} ملفات أخرى.',
+                      ),
+                      style: const TextStyle(color: muted),
+                    ),
+                  const SizedBox(height: 12),
+                  if (incoming)
+                    Text(
+                      tr(
+                        'This device cannot pull these files. Ask the sender to scan this device\u2019s fresh receiver QR again; saved chunks will be reused.',
+                        'لا يستطيع هذا الجهاز سحب هذه الملفات. اطلب من المرسِل مسح رمز استقبال هذا الجهاز الجديد مجددًا؛ وستُستخدم الأجزاء المحفوظة.',
+                      ),
+                      style: const TextStyle(color: muted),
+                    ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (!incoming)
+                        FilledButton.icon(
+                          onPressed: c.busy
+                              ? null
+                              : () => unawaited(resumeStoredQueue(queue)),
+                          icon: const AirIcon(Icons.qr_code_scanner, size: 18),
+                          label: Text(
+                            c.canResumeQueue(queue)
+                                ? tr('Resume now', 'استئناف الآن')
+                                : tr(
+                                    'Scan fresh QR to resume',
+                                    'مسح QR جديد للاستئناف',
+                                  ),
+                          ),
+                        ),
+                      if (incoming)
+                        FilledButton.icon(
+                          onPressed: c.busy ? null : () => c.go(2),
+                          icon: const AirIcon(Icons.qr_code, size: 18),
+                          label: Text(
+                            tr('Show receiver QR', 'عرض رمز الاستقبال'),
+                          ),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: c.busy
+                            ? null
+                            : () => unawaited(confirmCancelResumeQueue(queue)),
+                        icon: const AirIcon(Icons.delete_outline, size: 18),
+                        label: Text(tr('Forget queue', 'نسيان القائمة')),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        }),
+        const SizedBox(height: 16),
+      ],
+    );
+  }
+
+  Widget activity() {
+    final present = c.receivedFiles.map((f) => f.path).toSet();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (!c.busy && c.incoming != null)
+          incomingView(c.incoming!)
+        else
+          heading(
+            tr('In motion.', 'ملفاتك في الطريق.'),
+            tr(
+              'Real speed. Verified files. Resume when you reconnect.',
+              'سرعة فعلية. ملفات موثّقة. استئناف عند إعادة الاتصال.',
+            ),
+          ),
+        if (c.busy || c.incoming == null)
+          if (c.progress case final progress?)
+            card(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    progress.name,
+                    style: const TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  LinearProgressIndicator(
+                    value: progress.fraction,
+                    minHeight: 8,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    '${(progress.fraction * 100).toStringAsFixed(0)}% · ${size(progress.done)} / ${size(progress.total)}',
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '${size(progress.bytesPerSecond)}/s · ${progress.remaining?.inSeconds ?? '—'} ${tr('s left', 'ثانية متبقية')} · ${progress.workers} ${tr('connections', 'اتصالات')}',
+                    style: const TextStyle(color: neon),
+                  ),
+                  if (c.fileProgress.length > 1) ...[
+                    const SizedBox(height: 14),
+                    for (final file in c.fileProgress.values) ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              file.name.split('/').last,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '${(file.fraction * 100).toStringAsFixed(0)}%',
+                            style: const TextStyle(color: muted),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      LinearProgressIndicator(
+                        value: file.fraction,
+                        minHeight: 4,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                  ],
+                  const SizedBox(height: 18),
+                  if (c.busy)
+                    OutlinedButton.icon(
+                      onPressed: c.pause,
+                      icon: const AirIcon(Icons.pause),
+                      label: Text(tr('Pause', 'إيقاف مؤقت')),
+                    )
+                  else
+                    Text(
+                      tr(
+                        'Send or download the same file again to resume.',
+                        'أرسل أو نزّل نفس الملف مجددًا للاستئناف.',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        const SizedBox(height: 28),
+        resumeSection(),
+        receivedSection(),
+        const SizedBox(height: 28),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                tr('Transfer history', 'سجل النقل'),
+                style: const TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (c.history.isNotEmpty)
+              TextButton.icon(
+                onPressed: confirmClearHistory,
+                icon: const AirIcon(Icons.delete_outline, size: 18),
+                label: Text(tr('Clear', 'مسح')),
+              ),
+          ],
+        ),
+        Text(
+          tr(
+            'Kept only on this device, newest first.',
+            'يُحفظ على هذا الجهاز فقط، الأحدث أولًا.',
+          ),
+          style: const TextStyle(color: muted),
+        ),
+        const SizedBox(height: 16),
+        if (c.history.isEmpty)
+          Text(
+            tr(
+              'A fresh start. Completed transfers appear here.',
+              'بداية جديدة. ستظهر عمليات النقل المكتملة هنا.',
+            ),
+            style: const TextStyle(color: muted),
+          ),
+        ...c.history.map((h) {
+          final missing = h.received && !present.contains(h.path);
+          final details = [
+            h.received ? tr('Received', 'مستلم') : tr('Sent', 'مُرسل'),
+            if (h.size != null) size(h.size!),
+            formatHistoryTime(h.time),
+            if (h.peer != null) h.peer!,
+            if (missing) tr('no longer in the folder', 'لم يعد في المجلد'),
+          ].join(' · ');
+          return ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: AirIcon(
+              h.received ? Icons.south_west : Icons.north_east,
+              color: neon,
+            ),
+            title: Text(h.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              '$details\n${h.path}',
+              style: const TextStyle(fontSize: 12),
+            ),
+            isThreeLine: true,
+            trailing: h.received && !missing
+                ? fileActionButtons(h.path)
+                : const AirIcon(Icons.verified_outlined, size: 18),
+          );
+        }),
+      ],
+    );
+  }
+
   Widget serviceSettings() {
     final service = AppServices.instance;
     Future<void> update(Future<void> Function() action) async {
@@ -1271,13 +1887,74 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                 icon: const AirIcon(Icons.copy, size: 18),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => c.go(3),
+                    icon: const AirIcon(
+                      Icons.insert_drive_file_outlined,
+                      size: 18,
+                    ),
+                    label: Text(
+                      tr(
+                        'View ${c.receivedFiles.length} received files',
+                        'عرض الملفات المستلمة (${c.receivedFiles.length})',
+                      ),
+                    ),
+                  ),
+                  if (FileActions.canOpenFolder && c.store != null)
+                    TextButton.icon(
+                      onPressed: () => runFileAction(
+                        () => FileActions.openFolder(c.store!.root.path),
+                      ),
+                      icon: const AirIcon(Icons.folder_open, size: 18),
+                      label: Text(tr('Open folder', 'فتح المجلد')),
+                    ),
+                ],
+              ),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const AirIcon(Icons.download, color: neon),
+              title: Text(
+                tr('Unfinished-transfer limit', 'حد النقل غير المكتمل'),
+              ),
+              subtitle: Text(
+                tr(
+                  'Space reserved for transfers still arriving, including verification. Finished files are not counted. A change applies immediately to the next newly prepared file.',
+                  'المساحة المحجوزة لعمليات النقل الجارية، بما فيها التحقق. لا تُحسب الملفات المكتملة. يُطبّق التغيير فورًا على الملف الجديد التالي.',
+                ),
+              ),
+              trailing: DropdownButton<int>(
+                value: c.receiveQuotaBytes,
+                underline: const SizedBox.shrink(),
+                items:
+                    (<int>{
+                          ...receiveQuotaChoicesBytes,
+                          c.receiveQuotaBytes,
+                        }.toList()..sort())
+                        .map(
+                          (bytes) => DropdownMenuItem(
+                            value: bytes,
+                            child: Text(limitLabel(bytes)),
+                          ),
+                        )
+                        .toList(),
+                onChanged: (bytes) {
+                  if (bytes != null) unawaited(c.setReceiveQuotaBytes(bytes));
+                },
+              ),
+            ),
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const AirIcon(Icons.shield_outlined, color: neon),
               title: Text(tr('Security', 'الأمان')),
               subtitle: Text(
                 tr(
-                  'TLS + pinned certificate · pairing approval · SHA-256',
+                  'TLS + pinned certificate · QR pairing · SHA-256',
                   'TLS مع تثبيت الشهادة · موافقة الاقتران · SHA-256',
                 ),
               ),
@@ -1288,8 +1965,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
               title: Text(tr('Automatic tuning', 'الضبط التلقائي')),
               subtitle: Text(
                 tr(
-                  '1–4 connections · 2 MiB chunks · persistent resume',
-                  '1–4 اتصالات · أجزاء 2 ميغابايت · حفظ الاستئناف',
+                  '1–6 connections · 2 MiB chunks · persistent resume',
+                  '1–6 اتصالات · أجزاء 2 ميغابايت · حفظ الاستئناف',
                 ),
               ),
             ),
@@ -1299,8 +1976,8 @@ class _AirLinkHomeState extends State<AirLinkHome> {
       const SizedBox(height: 22),
       Text(
         tr(
-          'AirLink 1.2.3\nNo VIP. No accounts. Files transfer locally. Ads and optional diagnostics/updates use internet.\nKeep both apps open. Background operation depends on your OS. Verification temporarily needs twice the file size. The current receive allowance is 20 GiB for unfinished transfers.',
-          'AirLink 1.2.3\nدون VIP أو حسابات. نقل الملفات محلي؛ الإعلانات والإحصائيات والتحديثات الاختيارية تستخدم الإنترنت.\nأبقِ التطبيقين مفتوحين. العمل في الخلفية يعتمد على النظام. يتطلب التحقق مؤقتًا ضعف حجم الملف. الحد الحالي للحجوزات غير المكتملة هو 20 غيغابايت.',
+          'AirLink $appVersion\nNo VIP. No accounts. Files transfer locally. Ads and optional diagnostics/updates use internet.\nKeep both apps open. Background operation depends on your OS. Chunks land directly in the final file, so receipt needs the file size once. The receive allowance for unfinished transfers is set above.',
+          'AirLink $appVersion\nدون VIP أو حسابات. نقل الملفات محلي؛ الإعلانات والإحصائيات والتحديثات الاختيارية تستخدم الإنترنت.\nأبقِ التطبيقين مفتوحين. العمل في الخلفية يعتمد على النظام. القطع تنزل مباشرة بمكانها بالملف، فالاستقبال بده حجم الملف مرة وحدة. حد الحجوزات غير المكتملة مضبوط أعلاه.',
         ),
         style: const TextStyle(color: muted, height: 1.8),
       ),
@@ -1353,9 +2030,9 @@ class _AirLinkHomeState extends State<AirLinkHome> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'AirLink',
+                      'AirLink $appVersion',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

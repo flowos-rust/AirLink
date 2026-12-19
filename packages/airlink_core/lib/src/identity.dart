@@ -50,6 +50,27 @@ class Identity {
 String certificateFingerprint(X509Certificate certificate) =>
     sha256.convert(certificate.der).toString();
 
-Future<String> hashFile(String path) => Isolate.run(
-  () async => (await sha256.bind(File(path).openRead()).first).toString(),
-);
+/// Optional platform SHA-256 (Android MessageDigest uses hardware
+/// acceleration). Pure-Dart SHA-256 tops out around 55 MiB/s on a desktop
+/// and far less on a phone, and hashing runs before the first byte and
+/// after the last one, so on a 500 MiB file it alone felt like a hang.
+/// The app installs this hook where a native implementation exists; any
+/// failure or malformed result falls back to the Dart implementation.
+Future<String?> Function(String path)? nativeHashFile;
+
+Future<String> hashFile(String path) async {
+  final native = nativeHashFile;
+  if (native != null) {
+    try {
+      final digest = await native(path);
+      if (digest != null && RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+        return digest;
+      }
+    } catch (_) {
+      // Fall through to the portable implementation.
+    }
+  }
+  return Isolate.run(
+    () async => (await sha256.bind(File(path).openRead()).first).toString(),
+  );
+}

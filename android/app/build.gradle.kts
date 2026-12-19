@@ -59,4 +59,6 @@ dependencies {
     implementation("com.google.firebase:firebase-analytics")
     implementation("com.google.firebase:firebase-crashlytics")
     implementation("com.google.firebase:firebase-messaging")
+    // Host tests for pure Kotlin only (src/test); nothing ships in the APK.
+    testImplementation("junit:junit:4.13.2")
 }

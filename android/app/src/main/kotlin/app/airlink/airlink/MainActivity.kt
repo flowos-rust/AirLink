@@ -19,18 +19,28 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    /** One installed APK of an app: the base, or one installed split. */
+    private data class ApkPart(val file: File, val size: Long, val base: Boolean)
     private data class Entry(
         val id: String, val name: String, val size: Long, val category: String?,
-        val uri: Uri? = null, val file: File? = null, val packageName: String? = null
+        val uri: Uri? = null, val apkParts: List<ApkPart> = emptyList(),
+        val label: String? = null, val packageName: String? = null
     )
     private val entries = LinkedHashMap<String, Entry>()
     private val io = Executors.newSingleThreadExecutor()
     private var permissionReply: MethodChannel.Result? = null
     private var firebaseBridge: FirebaseBridge? = null
+    private var transferBridge: TransferServiceBridge? = null
+    private var hotspotBridge: HotspotBridge? = null
+    private var nativeBridge: NativeTransferBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         firebaseBridge = FirebaseBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        transferBridge = TransferServiceBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        FileBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        hotspotBridge = HotspotBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        nativeBridge = NativeTransferBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.airlink.airlink/picker")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -74,6 +84,8 @@ class MainActivity : FlutterActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         firebaseBridge?.onPermissionResult(requestCode, grantResults)
+        transferBridge?.onPermissionResult(requestCode, grantResults)
+        hotspotBridge?.onPermissionResult(requestCode, grantResults)
         if (requestCode == 991) {
             permissionReply?.success(null)
             permissionReply = null
@@ -126,14 +138,32 @@ class MainActivity : FlutterActivity() {
         val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         for (info in packageManager.queryIntentActivities(launch, 0)) {
             val app = info.activityInfo.applicationInfo
-            if (!app.splitSourceDirs.isNullOrEmpty()) continue
-            val file = File(app.sourceDir)
-            if (!file.canRead() || file.length() <= 0) continue
             val id = "app:${app.packageName}"
-            entries[id] = Entry(id, app.loadLabel(packageManager).toString() + ".apk",
-                file.length(), "apps", file = file, packageName = app.packageName)
+            if (entries.containsKey(id)) continue
+            // The base APK plus every split Android installed on this device
+            // (ABI, density, language, installed features). Splits that were
+            // never installed here do not exist to send. If any part cannot
+            // be read the whole app is omitted: offering a partial set would
+            // only deliver something that cannot install.
+            val base = app.sourceDir ?: continue
+            val dirs = listOf(base) +
+                (app.splitSourceDirs?.toList() ?: emptyList()).filter { !it.isNullOrEmpty() }
+            if (dirs.size > MAX_APK_PARTS || dirs.distinct().size != dirs.size) continue
+            val parts = dirs.mapIndexed { index, dir ->
+                val file = File(dir)
+                ApkPart(file, file.length(), index == 0)
+            }
+            if (parts.any { !it.file.canRead() || it.size <= 0L }) continue
+            val label = app.loadLabel(packageManager).toString()
+            // A split app is never named like one APK; Dart names the folder
+            // and parts (lib/app_bundle.dart) from label/package/parts.
+            entries[id] = Entry(id, if (parts.size == 1) "$label.apk" else label,
+                parts.sumOf { it.size }, "apps", apkParts = parts, label = label,
+                packageName = app.packageName)
         }
-        return entries.values.map { mapOf("id" to it.id, "name" to it.name, "size" to it.size, "category" to it.category) }
+        return entries.values.map { mapOf("id" to it.id, "name" to it.name, "size" to it.size,
+            "category" to it.category, "label" to it.label, "packageName" to it.packageName,
+            "parts" to maxOf(1, it.apkParts.size)) }
     }
 
     private fun appIcon(id: String?): ByteArray {
@@ -152,18 +182,34 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun prepare(ids: List<String>): List<Map<String, String>> {
+    /**
+     * One row per real file to transfer. Media produce one staged row; an app
+     * produces one row per installed APK part, base first, each with its
+     * original file name so Dart can keep split names meaningful.
+     */
+    private fun prepare(ids: List<String>): List<Map<String, Any>> {
         val selected = ids.distinct().map { entries[it] ?: throw IOException("Selection changed; refresh files") }
         if (selected.isEmpty()) return emptyList()
         val dir = File(cacheDir, "airlink_picker/${UUID.randomUUID()}")
         if (!dir.mkdirs()) throw IOException("Storage unavailable")
         try {
             var available = dir.usableSpace
-            val result = mutableListOf<Map<String, String>>()
+            val result = mutableListOf<Map<String, Any>>()
             for ((i, entry) in selected.withIndex()) {
-                val directlyReadable = entry.file
-                if (directlyReadable != null && directlyReadable.canRead()) {
-                    result.add(mapOf("id" to entry.id, "path" to directlyReadable.absolutePath))
+                if (entry.apkParts.isNotEmpty()) {
+                    // No staging copy and no merged archive: the installed
+                    // APKs are hashed and streamed where they already are,
+                    // keeping their signatures. An app updated since listing
+                    // changes size or path, and mixing versions cannot
+                    // install, so ask for a refresh instead.
+                    if (entry.apkParts.any { !it.file.canRead() || it.file.length() != it.size }) {
+                        throw IOException("App changed; refresh files")
+                    }
+                    for (part in entry.apkParts) {
+                        result.add(mapOf("id" to entry.id, "path" to part.file.absolutePath,
+                            "size" to part.size, "part" to if (part.base) "base" else "split",
+                            "fileName" to part.file.name))
+                    }
                     continue
                 }
                 if (entry.size > available) throw IOException("Insufficient storage")
@@ -176,7 +222,7 @@ class MainActivity : FlutterActivity() {
                 }
                 if (output.length() != entry.size) throw IOException("File size changed during preparation")
                 available -= output.length()
-                result.add(mapOf("id" to entry.id, "path" to output.absolutePath))
+                result.add(mapOf("id" to entry.id, "path" to output.absolutePath, "size" to entry.size))
             }
             return result
         } catch (e: Exception) {
@@ -186,10 +232,18 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        hotspotBridge?.dispose()
+        nativeBridge?.dispose()
+        transferBridge?.dispose()
         firebaseBridge?.dispose()
         permissionReply?.error("PICKER", "Activity closed", null)
         permissionReply = null
         io.shutdown()
         super.onDestroy()
+    }
+    private companion object {
+        /** Real split sets are far smaller; a bound keeps a broken package
+         *  record from turning one tap into an unbounded queue. */
+        const val MAX_APK_PARTS = 128
     }
 }

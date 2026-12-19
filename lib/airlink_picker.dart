@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'air_icon.dart';
+import 'app_bundle.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,10 +8,25 @@ import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 
 class PickerFile {
-  const PickerFile(this.path, this.name, this.size, {this.id, this.category});
+  const PickerFile(
+    this.path,
+    this.name,
+    this.size, {
+    this.id,
+    this.category,
+    this.label,
+    this.packageName,
+    this.parts = 1,
+  });
   final String path, name;
   final int size;
   final String? id, category;
+
+  /// Installed-app facts from Android, used to name a split-APK set.
+  /// [parts] is the base APK plus every installed split; [size] is their
+  /// total, so the list shows what will actually be transferred.
+  final String? label, packageName;
+  final int parts;
   String get key => id ?? path;
   String get kind {
     if (category != null) return category!;
@@ -107,6 +123,9 @@ class _AirLinkPickerState extends State<AirLinkPicker> {
             map['size'] as int,
             id: map['id'] as String,
             category: map['category'] as String?,
+            label: map['label'] as String?,
+            packageName: map['packageName'] as String?,
+            parts: map['parts'] as int? ?? 1,
           );
           next[item.key] = item;
         }
@@ -193,21 +212,88 @@ class _AirLinkPickerState extends State<AirLinkPicker> {
           .where((f) => f.id != null)
           .map((f) => f.id!)
           .toList();
-      final staged = <String, String>{};
+      // One row per real file: media have one, a split-APK app has one per
+      // installed part, base first.
+      final staged = <String, List<Map<Object?, Object?>>>{};
       if (ids.isNotEmpty) {
         final rows =
             await channel.invokeListMethod<dynamic>('prepare', ids) ?? [];
         for (final row in rows) {
           final map = Map<Object?, Object?>.from(row as Map);
-          staged[map['id'] as String] = map['path'] as String;
+          staged.putIfAbsent(map['id'] as String, () => []).add(map);
         }
       }
-      final result = selected.map((f) {
-        if (f.id == null) return f;
-        final path = staged[f.id];
-        if (path == null) throw StateError('File unavailable');
-        return PickerFile(path, f.name, f.size, category: f.category);
-      }).toList();
+      final result = <PickerFile>[];
+      for (final f in selected) {
+        if (f.id == null) {
+          result.add(f);
+          continue;
+        }
+        final rows = staged[f.id];
+        if (rows == null || rows.isEmpty) {
+          throw StateError('File unavailable');
+        }
+        final parts = [
+          for (final row in rows)
+            if (row['part'] != null)
+              ApkPart(
+                path: row['path'] as String,
+                fileName: row['fileName'] as String? ?? '',
+                size: row['size'] as int? ?? 0,
+                isBase: row['part'] == 'base',
+              ),
+        ];
+        if (parts.isEmpty) {
+          result.add(
+            PickerFile(
+              rows.first['path'] as String,
+              f.name,
+              f.size,
+              category: f.category,
+            ),
+          );
+        } else if (parts.length == 1) {
+          result.add(
+            PickerFile(
+              parts.single.path,
+              singleApkName(f.label ?? f.name),
+              parts.single.size,
+              category: f.category,
+            ),
+          );
+        } else {
+          // A set, never a fake single APK: base, every split under its
+          // original name, and install notes, all in one folder. Each file
+          // keeps the normal hashing, resume, and verification path.
+          if (parts.length != f.parts ||
+              parts.where((part) => part.isBase).length != 1) {
+            throw StateError('App changed; refresh files');
+          }
+          final label = f.label ?? f.name;
+          final paths = splitApkPaths(label, f.packageName, parts);
+          for (var i = 0; i < parts.length; i++) {
+            result.add(
+              PickerFile(
+                parts[i].path,
+                paths[i],
+                parts[i].size,
+                category: 'apps',
+              ),
+            );
+          }
+          final notes = await _installNotes(
+            splitApkInstallNotes(label, f.packageName, apkPartNames(parts)),
+          );
+          result.add(
+            PickerFile(
+              notes.path,
+              paths.last,
+              await notes.length(),
+              category: 'apps',
+            ),
+          );
+        }
+      }
       if (mounted) Navigator.pop(context, result);
     } catch (_) {
       if (mounted) {
@@ -221,6 +307,22 @@ class _AirLinkPickerState extends State<AirLinkPicker> {
     } finally {
       if (mounted) setState(() => preparing = false);
     }
+  }
+
+  /// The only staged file of a split set; the APKs themselves are read
+  /// where Android installed them. Kept in application support, not the
+  /// system temp folder, so a persisted resume queue still finds this exact
+  /// INSTALL.txt after a kill or restart. If the installed app itself is
+  /// updated, the queue's size/hash check leaves its changed parts pending
+  /// instead of sending different bytes.
+  Future<File> _installNotes(String contents) async {
+    final support = await getApplicationSupportDirectory();
+    final parent = Directory(p.join(support.path, 'split-apk-notes'));
+    await parent.create(recursive: true);
+    final dir = await parent.createTemp('airlink-split-');
+    final file = File(p.join(dir.path, 'INSTALL.txt'));
+    await file.writeAsString(contents, flush: true);
+    return file;
   }
 
   String bytes(int n) => n >= 1073741824
@@ -426,7 +528,12 @@ class _AirLinkPickerState extends State<AirLinkPicker> {
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                               ),
-                              subtitle: Text(bytes(f.size)),
+                              subtitle: Text(
+                                f.parts > 1
+                                    ? '${bytes(f.size)} · ${f.parts} '
+                                          '${tr('parts · split APK', 'أجزاء · APK مقسّمة')}'
+                                    : bytes(f.size),
+                              ),
                               value: checked,
                               onChanged: preparing
                                   ? null
@@ -450,8 +557,8 @@ class _AirLinkPickerState extends State<AirLinkPicker> {
                   ),
                   child: Text(
                     tr(
-                      'Share APK files. Installed Android apps stored in multiple parts are not listed.',
-                      'إرسال ملفات APK. تطبيقات Android المثبتة على عدة أجزاء لا تظهر في القائمة.',
+                      'Apps Android installed in several parts are sent as one folder with base.apk, every split, and INSTALL.txt. They need a split-APK installer and may not match another device.',
+                      'التطبيقات المثبتة على عدة أجزاء تُرسل مجلدًا واحدًا فيه base.apk وكل الأجزاء وINSTALL.txt. تحتاج مثبّت APK مقسّمة وقد لا تناسب جهازًا آخر.',
                     ),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
