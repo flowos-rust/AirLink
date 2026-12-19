@@ -12,4 +12,10 @@ void main() {
       contains('SecurityException'),
     );
   });
+
+  test('hotspot permission state is explicit, never silent', () {
+    expect(hotspotPermissionLabel(true, arabic: true), contains('ممنوحة'));
+    expect(hotspotPermissionLabel(false, arabic: true), contains('غير ممنوحة'));
+    expect(hotspotPermissionLabel(null, arabic: false), contains('checking'));
+  });
 }

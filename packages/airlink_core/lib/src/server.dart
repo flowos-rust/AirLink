@@ -48,6 +48,7 @@ class AirLinkServer {
 
   final Map<String, Stopwatch> _receiveTimers = {};
   final Map<String, int> _resumeBytes = {};
+  final Map<String, int> _receivedBytes = {};
   final Map<String, SharedFile> shared = {};
   final Map<String, DateTime> _tokens = {};
   final Map<String, DateTime> _tickets = {};
@@ -572,6 +573,7 @@ class AirLinkServer {
           0,
           (s, i) => s + f.lengthOf(i),
         );
+        _receivedBytes[f.id] = _resumeBytes[f.id]!;
         _incomingUpdate(
           batch,
           f,
@@ -652,37 +654,60 @@ class AirLinkServer {
           return;
         }
         if (path.length == 4 && path[3] == 'stream' && r.method == 'PUT') {
-          // One persistent TLS connection for the whole file. The
-          // per-chunk endpoint below stays for older senders.
+          // Persistent TLS streams for the file; with a length, one
+          // segment of several running in parallel. The per-chunk
+          // endpoint below stays for older senders.
           final offset = int.tryParse(r.uri.queryParameters['offset'] ?? '');
+          final length = int.tryParse(r.uri.queryParameters['length'] ?? '');
           final f = store.offer(id);
-          if (offset == null || offset < 0 || offset > f.size) {
+          if (offset == null ||
+              offset < 0 ||
+              offset > f.size ||
+              (length != null && (length < 0 || offset + length > f.size))) {
             throw const FormatException('Invalid stream offset');
           }
           _activeUploads++;
           try {
             var lastReport = 0;
+            var lastSeen = offset;
             final received = await store.writeStream(
               id,
               offset,
               r.timeout(const Duration(seconds: 60)),
+              length: length,
               onBytes: (total) {
-                if (total - lastReport < 4 * 1024 * 1024) return;
-                lastReport = total;
+                // Segments land out of order, so progress sums the
+                // deltas of every stream instead of trusting one
+                // stream's absolute offset.
+                _receivedBytes[id] =
+                    (_receivedBytes[id] ?? _resumeBytes[id] ?? 0) +
+                    (total - lastSeen);
+                lastSeen = total;
+                final done = _receivedBytes[id]!;
+                if (done - lastReport < 4 * 1024 * 1024) return;
+                lastReport = done;
                 final elapsed =
                     (_receiveTimers[id]?.elapsedMicroseconds ?? 1) / 1000000;
                 final speed =
-                    (total - (_resumeBytes[id] ?? 0)) / max(.001, elapsed);
+                    (done - (_resumeBytes[id] ?? 0)) / max(.001, elapsed);
                 _incomingUpdate(
                   batch,
                   f,
-                  total,
+                  done,
                   IncomingFileStatus.receiving,
                   speed: speed,
                 );
               },
             );
-            _incomingUpdate(batch, f, received, IncomingFileStatus.receiving);
+            _receivedBytes[id] =
+                (_receivedBytes[id] ?? _resumeBytes[id] ?? 0) +
+                (received - lastSeen);
+            _incomingUpdate(
+              batch,
+              f,
+              _receivedBytes[id]!,
+              IncomingFileStatus.receiving,
+            );
             _json(r, {'received': received});
           } finally {
             _activeUploads--;

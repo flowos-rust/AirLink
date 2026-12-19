@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'identity.dart';
 import 'model.dart';
@@ -261,13 +263,22 @@ class TransferStore {
         final raf = await _data(id).open(mode: FileMode.append);
         try {
           await raf.setPosition(index * f.chunkSizeBytes);
+          // Coalesce TLS-record-sized pieces into ~1 MiB writes:
+          // awaiting a file write per network packet serializes the
+          // socket behind storage latency and caps throughput far
+          // below the radio, which is what a phone hotspot showed.
+          final buffer = BytesBuilder(copy: false);
           await for (final data in stream) {
             bytes += data.length;
             if (bytes > expected) {
               throw const FormatException('Chunk exceeds declared size');
             }
-            await raf.writeFrom(data);
+            buffer.add(data);
+            if (buffer.length >= 1024 * 1024) {
+              await raf.writeFrom(buffer.takeBytes());
+            }
           }
+          if (buffer.isNotEmpty) await raf.writeFrom(buffer.takeBytes());
         } finally {
           await raf.close();
         }
@@ -311,11 +322,17 @@ class TransferStore {
     }
   }
 
-  Future<void> _persistDone(String id) => _doneFile(id).writeAsString(
-    jsonEncode({
-      'chunks': (_done[id] ?? {}).toList()..sort(),
-      'bytes': _streamBytes[id] ?? 0,
-    }),
+  /// Serialized per file: parallel segment streams persist landed
+  /// chunks at the same time, and two writers racing one done-file
+  /// could tear it and lose resume state.
+  Future<void> _persistDone(String id) => _locked(
+    'persist:$id',
+    () => _doneFile(id).writeAsString(
+      jsonEncode({
+        'chunks': (_done[id] ?? {}).toList()..sort(),
+        'bytes': _streamBytes[id] ?? 0,
+      }),
+    ),
   );
 
   /// Bytes the sender may skip: the contiguous prefix already on disk.
@@ -323,30 +340,42 @@ class TransferStore {
     final f = offer(id);
     await completed(id);
     final streamed = _streamBytes[id] ?? 0;
-    if (streamed > 0) return streamed;
     final done = _done[id] ?? {};
     var prefix = 0;
     while (prefix < f.chunks && done.contains(prefix)) {
       prefix++;
     }
-    return prefix >= f.chunks ? f.size : prefix * f.chunkSizeBytes;
+    final chunkPrefix = prefix >= f.chunks ? f.size : prefix * f.chunkSizeBytes;
+    // Segmented streams land chunks out of order; the legacy
+    // contiguous counter may lag the chunk prefix or lead it
+    // mid-chunk. Either way the larger is safely on disk.
+    return streamed > chunkPrefix ? streamed : chunkPrefix;
   }
 
-  /// Writes one persistent upload stream at [offset]. The sender keeps
-  /// a single TLS connection for the whole file; landed chunk
-  /// boundaries and the contiguous byte count persist as they pass, so
-  /// a dropped connection resumes from [contiguousBytes], not zero.
+  /// Writes one persistent upload stream at [offset], optionally
+  /// bounded to [length] bytes so several segment streams of the
+  /// same file run in parallel (one TCP flow over a lossy hotspot
+  /// is window-limited far below the radio; SHAREit-class tools
+  /// open several). Landed chunk boundaries persist as they pass,
+  /// so a dropped segment resumes from the done-chunk set. Writes
+  /// coalesce to ~1 MiB: awaiting storage per TLS record was a
+  /// hard throughput ceiling on the receiver.
   Future<int> writeStream(
     String id,
     int offset,
     Stream<List<int>> stream, {
+    int? length,
     void Function(int totalBytes)? onBytes,
   }) async {
     final f = offer(id);
     if (!_direct(id)) {
       throw const FormatException('Streaming unsupported for this partial');
     }
-    final lock = '$id/stream';
+    final end = length == null ? f.size : offset + length;
+    if (offset < 0 || end > f.size || end < offset) {
+      throw const FormatException('Invalid stream range');
+    }
+    final lock = '$id/stream/$offset';
     if (!_activeChunks.add(lock)) {
       throw const FormatException('Chunk already in flight');
     }
@@ -356,34 +385,57 @@ class TransferStore {
       final raf = await _data(id).open(mode: FileMode.append);
       try {
         await raf.setPosition(offset);
-        await for (final data in stream) {
-          if (bytes + data.length > f.size) {
-            throw const FormatException('Stream exceeds declared size');
-          }
-          await raf.writeFrom(data);
-          bytes += data.length;
+        final buffer = BytesBuilder(copy: false);
+        Future<void> flushBuffer() async {
+          if (buffer.isEmpty) return;
+          await raf.writeFrom(buffer.takeBytes());
           onBytes?.call(bytes);
           if (bytes - lastPersist >= f.chunkSizeBytes) {
             lastPersist = bytes;
-            _streamBytes[id] = bytes;
-            final landed = bytes ~/ f.chunkSizeBytes;
-            (_done[id] ??= {}).addAll([
-              for (var i = 0; i < landed && i < f.chunks; i++) i,
-            ]);
+            _markLanded(id, f, offset, bytes);
             await _persistDone(id);
           }
         }
+
+        await for (final data in stream) {
+          if (bytes + data.length > end) {
+            throw const FormatException('Stream exceeds declared size');
+          }
+          bytes += data.length;
+          buffer.add(data);
+          if (buffer.length >= 1024 * 1024) await flushBuffer();
+        }
+        await flushBuffer();
       } finally {
         await raf.close();
       }
-      _streamBytes[id] = bytes;
-      if (bytes >= f.size) {
-        (_done[id] ??= {}).addAll([for (var i = 0; i < f.chunks; i++) i]);
+      if (length != null && bytes != end) {
+        throw const FormatException('Truncated stream segment');
       }
+      _markLanded(id, f, offset, bytes);
       await _persistDone(id);
       return bytes;
     } finally {
       _activeChunks.remove(lock);
+    }
+  }
+
+  /// Records chunks fully covered by [start]..[end] as landed, and
+  /// advances the legacy contiguous counter when this stream extends
+  /// it (single-stream senders resume mid-chunk from it).
+  void _markLanded(String id, FileOffer f, int start, int end) {
+    final done = _done[id] ??= {};
+    final contiguous = _streamBytes[id] ?? 0;
+    for (var i = start ~/ f.chunkSizeBytes; i < f.chunks; i++) {
+      final chunkStart = i * f.chunkSizeBytes;
+      final chunkEnd = min((i + 1) * f.chunkSizeBytes, f.size);
+      if (chunkEnd > end) break;
+      // A chunk counts only when every byte is on disk: covered by
+      // this stream, or by the contiguous prefix before it.
+      if (chunkStart >= start || chunkStart < contiguous) done.add(i);
+    }
+    if (start <= contiguous && end > contiguous) {
+      _streamBytes[id] = end;
     }
   }
 

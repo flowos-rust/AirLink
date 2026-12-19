@@ -52,6 +52,54 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
     private var permissionReply: MethodChannel.Result? = null
 
     private var boundNetwork: Network? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /**
+     * Wi-Fi power save is a silent throughput killer on phone
+     * hotspots: the radio dozes between beacons and a single TCP
+     * flow crawls at hundreds of KB/s while the link looks fine.
+     * A low-latency lock (high-performance before Android 10)
+     * keeps the radio awake for the transfer only.
+     */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        try {
+            val mode = if (Build.VERSION.SDK_INT >= 29)
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else
+                @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wifi.createWifiLock(mode, "airlink-transfer").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+            // Lock refused: transfer still runs, possibly slower.
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
+    }
+
+    /** Negotiated link facts for the status line, so slowness can
+     *  be told apart from a weak 2.4 GHz / low-rate association. */
+    private fun linkInfo(): Map<String, Any?> {
+        return try {
+            @Suppress("DEPRECATION")
+            val info = wifi.connectionInfo
+            mapOf(
+                "frequencyMhz" to info?.frequency,
+                "linkSpeedMbps" to info?.linkSpeed,
+                "rssi" to info?.rssi
+            )
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var connectReply: MethodChannel.Result? = null
 
@@ -60,6 +108,15 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "startHotspot" -> startHotspot(result)
+                    "permissionState" -> result.success(
+                        mapOf(
+                            "granted" to (
+                                activity.checkSelfPermission(requiredPermission()) ==
+                                    PackageManager.PERMISSION_GRANTED
+                                ),
+                            "permission" to requiredPermission()
+                        )
+                    )
                     "stopHotspot" -> {
                         stopHotspot()
                         result.success(null)
@@ -70,6 +127,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
                         if (ssid.isNullOrEmpty()) result.success(false)
                         else connectHotspot(ssid, passphrase, result)
                     }
+                    "linkInfo" -> result.success(linkInfo())
                     "disconnectHotspot" -> {
                         disconnectHotspot()
                         result.success(null)
@@ -137,6 +195,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
                 started: WifiManager.LocalOnlyHotspotReservation
             ) {
                 reservation = started
+                acquireWifiLock()
                 val info = describe(started)
                 hotspotInfo = info
                 answerStart(info ?: mapOf("status" to "no_credentials"))
@@ -248,6 +307,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
         }
         reservation = null
         hotspotInfo = null
+        if (boundNetwork == null) releaseWifiLock()
     }
 
     private fun connectHotspot(
@@ -277,6 +337,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 boundNetwork = network
+                acquireWifiLock()
                 // Route this process over the hotspot: it has no
                 // internet, so Android would otherwise keep sockets
                 // on mobile data and the receiver stays unreachable.
@@ -327,6 +388,7 @@ class HotspotBridge(private val activity: Activity, messenger: BinaryMessenger) 
             boundNetwork = null
             connectivity.bindProcessToNetwork(null)
         }
+        if (reservation == null) releaseWifiLock()
     }
 
     fun dispose() {

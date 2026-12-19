@@ -462,6 +462,51 @@ void main() {
     expect(await output.readAsBytes(), bytes);
   });
 
+  test('parallel segment streams land out of order and finish', () async {
+    final root = Directory('${temp.path}/segments');
+    final store = TransferStore(root);
+    await store.initialize();
+    // 40 MiB at 8 MiB chunks: five chunks, segments split them.
+    final bytes = List<int>.generate(
+      40 * 1024 * 1024,
+      (i) => (i * 7 + i ~/ 1024) % 251,
+    );
+    final offer = FileOffer(
+      name: 'segments.bin',
+      size: bytes.length,
+      digest: sha256.convert(bytes).toString(),
+    );
+    await store.prepare(offer);
+    Stream<List<int>> pieces(int start, int end) async* {
+      var at = start;
+      while (at < end) {
+        final next = at + 65536 > end ? end : at + 65536;
+        yield bytes.sublist(at, next);
+        at = next;
+      }
+    }
+
+    final mib = 1024 * 1024;
+    await Future.wait([
+      store.writeStream(
+        offer.id,
+        24 * mib,
+        pieces(24 * mib, 40 * mib),
+        length: 16 * mib,
+      ),
+      store.writeStream(offer.id, 0, pieces(0, 16 * mib), length: 16 * mib),
+      store.writeStream(
+        offer.id,
+        16 * mib,
+        pieces(16 * mib, 24 * mib),
+        length: 8 * mib,
+      ),
+    ]);
+    expect((await store.completed(offer.id)).length, offer.chunks);
+    final output = await store.finish(offer.id);
+    expect(await hashFile(output.path), offer.digest);
+  });
+
   test('offer chunk size rides the wire; legacy offers keep 2 MiB', () {
     final fresh = FileOffer(name: 'a.bin', size: 10, digest: '1' * 64);
     expect(fresh.chunkSizeBytes, 8 * 1024 * 1024);

@@ -42,7 +42,7 @@ class FileBridge(private val activity: Activity, messenger: BinaryMessenger) {
      * implementation made a 500 MiB file feel stuck for tens of seconds.
      */
     private fun sha256(path: String, result: MethodChannel.Result) {
-        thread(name = "airlink-sha256") {
+        thread(name = "airlink-sha256", priority = Thread.MIN_PRIORITY) {
             val digest = try {
                 val file = File(path)
                 if (!file.isFile) null else {

@@ -18,9 +18,20 @@ import 'transfer_foreground.dart';
 /// Visible build stamp, shown on Home/Receive/Settings so both
 /// devices can confirm they run the same new build. Keep in step
 /// with pubspec.yaml version.
-const appVersion = '1.3.0';
+const appVersion = '1.3.1';
 
 enum HotspotState { idle, starting, ready, failed }
+
+/// Android reports its hostname as "localhost", which read like the
+/// transfer was looping back to the same phone. It is only a label;
+/// show a real device label plus the peer address instead.
+String deviceDisplayName(String raw, [String? address]) {
+  final name = raw.trim();
+  final label = name.isEmpty || name.toLowerCase() == 'localhost'
+      ? 'AirLink'
+      : name;
+  return address == null || address.isEmpty ? label : '$label · $address';
+}
 
 class AirLinkController extends ChangeNotifier {
   AirLinkController({TransferForeground? foreground})
@@ -73,6 +84,11 @@ class AirLinkController extends ChangeNotifier {
   /// Its credentials ride in the QR; null means shared-Wi-Fi pairing.
   HotspotInfo? hotspotInfo;
   HotspotState hotspotState = HotspotState.idle;
+
+  /// Whether Android already granted the hotspot permission. Shown on
+  /// Receive so "no dialog appeared" reads as already-granted, never
+  /// as the app silently skipping the request. Null = still checking.
+  bool? hotspotPermissionGranted;
 
   /// Exact Arabic reason the hotspot could not start, when failed.
   String? hotspotFailure;
@@ -245,11 +261,13 @@ class AirLinkController extends ChangeNotifier {
       // Entering Receive always drives the hotspot, even when the
       // server is still starting: before, tapping Receive before
       // host() finished meant the permission was never requested.
-      unawaited(
-        host().then((_) {
-          if (tab == 2) unawaited(ensureHotspot());
-        }),
-      );
+      // Hotspot creation does not depend on the server, so drive it
+      // immediately in parallel: chaining it behind host() meant a
+      // slow or failed host start silently skipped the permission
+      // request altogether.
+      unawaited(refreshHotspotPermission());
+      unawaited(ensureHotspot());
+      unawaited(host());
       unawaited(refreshQr(rotate: false));
     }
     if (value != 2) unawaited(_stopHotspotIfIdle());
@@ -280,6 +298,11 @@ class AirLinkController extends ChangeNotifier {
   /// scanning phone joins by itself. Failure is not fatal: pairing
   /// falls back to a shared Wi-Fi or a manually enabled hotspot,
   /// with the guidance card explaining exactly that.
+  Future<void> refreshHotspotPermission() async {
+    hotspotPermissionGranted = await Hotspot.permissionGranted();
+    notifyListeners();
+  }
+
   Future<void> ensureHotspot() async {
     if (!Hotspot.supported ||
         hotspotInfo != null ||
@@ -288,13 +311,20 @@ class AirLinkController extends ChangeNotifier {
     }
     hotspotState = HotspotState.starting;
     hotspotFailure = null;
+    hotspotPermissionGranted = await Hotspot.permissionGranted();
     status(
-      tr(
-        'Creating a hotspot for the sender… allow the nearby-devices permission so AirLink can create it.',
-        'جارٍ إنشاء نقطة اتصال للمرسِل… اسمح بصلاحية الأجهزة القريبة حتى يقدر AirLink ينشئها.',
-      ),
+      hotspotPermissionGranted == true
+          ? tr(
+              'Hotspot permission already granted. Creating a hotspot for the sender…',
+              'صلاحية نقطة الاتصال ممنوحة أصلاً. جارٍ إنشاء نقطة اتصال للمرسِل…',
+            )
+          : tr(
+              'Creating a hotspot for the sender… Android will ask for the nearby-devices permission; allow it so AirLink can create the hotspot.',
+              'جارٍ إنشاء نقطة اتصال للمرسِل… أندرويد رح يطلب صلاحية الأجهزة القريبة، اسمح فيها حتى يقدر AirLink ينشئ النقطة.',
+            ),
     );
     final result = await Hotspot.start();
+    hotspotPermissionGranted = await Hotspot.permissionGranted();
     if (!result.ok) {
       hotspotState = HotspotState.failed;
       hotspotFailure = hotspotFailureArabic(result.failure, result.reason);
@@ -459,6 +489,17 @@ class AirLinkController extends ChangeNotifier {
       _joinedHotspot = await Hotspot.connect(
         HotspotInfo(qr.hotspotSsid!, qr.hotspotPassphrase),
       );
+      if (_joinedHotspot) {
+        final link = await Hotspot.linkSummary();
+        if (link != null) {
+          status(
+            tr(
+              'Hotspot joined ($link). Starting…',
+              'اتصلت بنقطة الاتصال ($link). جارٍ البدء…',
+            ),
+          );
+        }
+      }
       if (_joinedHotspot &&
           await _raceCandidates(
             qr,
@@ -512,7 +553,7 @@ class AirLinkController extends ChangeNotifier {
           }
           client?.close();
           client = next;
-          peerName = name;
+          peerName = deviceDisplayName(name, address);
           remoteFiles = catalog;
           unawaited(AppServices.instance.event('pairing_completed'));
           status(tr('Connected to $name', 'متصل بـ $name'));
@@ -714,7 +755,7 @@ class AirLinkController extends ChangeNotifier {
       final next = AirLinkServer(
         identity: identity,
         store: store!,
-        name: Platform.localHostname,
+        name: deviceDisplayName(Platform.localHostname),
         browserPage: await rootBundle.loadString('assets/gateway.html'),
         approvePair: (ip) => approvePair(ip),
         onReceived: (file) {
@@ -935,10 +976,10 @@ class AirLinkController extends ChangeNotifier {
       client?.close();
       client = next;
       next = null;
-      peerName = name;
+      peerName = deviceDisplayName(name, next!.link.uri.host);
       unawaited(AppServices.instance.event('pairing_completed'));
       remoteFiles = catalog;
-      status(tr('Connected to $name', 'متصل بـ $name'));
+      status(tr('Connected to $peerName', 'متصل بـ $peerName'));
     } catch (e) {
       next?.close();
       status(describeError(e));
@@ -1026,6 +1067,7 @@ class AirLinkController extends ChangeNotifier {
       // Several files move at once under one global chunk budget in
       // the client; progress is per file in [fileProgress] and the
       // aggregate bar/notification sums them honestly.
+      var lastReportUi = DateTime.fromMillisecondsSinceEpoch(0);
       void report(String offerId, TransferProgress value) {
         fileProgress[offerId] = value;
         final activeDone = fileProgress.values.fold<int>(
@@ -1056,6 +1098,15 @@ class AirLinkController extends ChangeNotifier {
         if (value.done == value.total) {
           message = tr('Verifying file…', 'جارٍ التحقق من الملف…');
         }
+        // Progress callbacks arrive per segment; rebuilding the UI
+        // and reposting the notification on every one steals CPU
+        // from the transfer itself. Twice a second is plenty.
+        final now = DateTime.now();
+        if (value.done != value.total &&
+            now.difference(lastReportUi) < const Duration(milliseconds: 500)) {
+          return;
+        }
+        lastReportUi = now;
         unawaited(
           foreground.show(
             _outgoingNotice(
@@ -1154,7 +1205,7 @@ class AirLinkController extends ChangeNotifier {
           final batch = toSend.skip(offset).take(50).toList();
           await activeClient.announceUploads(
             batch.map((item) => item.offer).toList(),
-            Platform.localHostname,
+            deviceDisplayName(Platform.localHostname),
           );
           await runPool(batch, (item) async {
             // From here the offer id is on the wire; the background

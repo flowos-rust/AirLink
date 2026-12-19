@@ -58,6 +58,21 @@ String hotspotFailureArabic(
     'ما قدرت أنشئ نقطة اتصال. شغّلها يدوياً من الإعدادات أو وصّل الجهازين على نفس Wi-Fi، وبعدين امسح QR.',
 };
 
+/// Visible permission state for the Receive card, so an
+/// already-granted permission is shown as granted instead of looking
+/// like the app never asked. Pure so it is unit-testable.
+String hotspotPermissionLabel(bool? granted, {required bool arabic}) =>
+    switch ((granted, arabic)) {
+      (true, true) => 'صلاحية نقطة الاتصال: ممنوحة ✓',
+      (true, false) => 'Hotspot permission: granted ✓',
+      (false, true) =>
+        'صلاحية نقطة الاتصال: غير ممنوحة — أندرويد رح يطلبها عند الإنشاء',
+      (false, false) =>
+        'Hotspot permission: not granted — Android will ask when creating',
+      (null, true) => 'صلاحية نقطة الاتصال: جارٍ التحقق…',
+      (null, false) => 'Hotspot permission: checking…',
+    };
+
 /// Android local-only hotspot bridge (`HotspotBridge.kt`).
 ///
 /// Receiver side: requests the runtime permission Android requires
@@ -100,6 +115,24 @@ abstract final class Hotspot {
     }
   }
 
+  /// Whether Android already granted the hotspot runtime permission.
+  /// Null when unknown (non-Android or bridge missing). The Receive
+  /// card shows this explicitly: granted means no dialog will appear,
+  /// not granted means pressing create must trigger Android's dialog.
+  static Future<bool?> permissionGranted() async {
+    if (!supported) return null;
+    try {
+      final result = await _channel.invokeMapMethod<String, Object?>(
+        'permissionState',
+      );
+      return result?['granted'] as bool?;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   static Future<void> stop() async {
     if (!supported) return;
     try {
@@ -128,6 +161,30 @@ abstract final class Hotspot {
       return false;
     } on MissingPluginException {
       return false;
+    }
+  }
+
+  /// Negotiated Wi-Fi link facts (band frequency, link rate,
+  /// signal) for the status line, so a weak association is visible
+  /// instead of looking like an app bug. Null when unknown.
+  static Future<String?> linkSummary() async {
+    if (!supported) return null;
+    try {
+      final info = await _channel.invokeMapMethod<String, Object?>('linkInfo');
+      final freq = (info?['frequencyMhz'] as num?)?.toInt() ?? 0;
+      final speed = (info?['linkSpeedMbps'] as num?)?.toInt() ?? 0;
+      final rssi = (info?['rssi'] as num?)?.toInt() ?? 0;
+      if (freq <= 0 && speed <= 0) return null;
+      final band = freq >= 5000 ? '5GHz' : (freq > 0 ? '2.4GHz' : '');
+      return [
+        if (band.isNotEmpty) band,
+        if (speed > 0) '$speed Mbps',
+        if (rssi < 0) '$rssi dBm',
+      ].join(' · ');
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
     }
   }
 

@@ -79,7 +79,7 @@ class AirLinkClient {
       ..connectionTimeout = const Duration(seconds: 4)
       // Headroom above the chunk window so control requests (status,
       // finish) never queue behind chunk uploads for a connection.
-      ..maxConnectionsPerHost = 8
+      ..maxConnectionsPerHost = 12
       ..idleTimeout = const Duration(seconds: 90)
       ..badCertificateCallback = (cert, host, port) =>
           host == link.uri.host &&
@@ -95,7 +95,7 @@ class AirLinkClient {
   /// Several files move concurrently, but the total number of chunk
   /// uploads/downloads in flight stays bounded, so three files do
   /// not become three times the sockets strangling the Wi-Fi radio.
-  static const maxConcurrentChunks = 4;
+  static const maxConcurrentChunks = 6;
   int _chunksInFlight = 0;
   final List<Completer<void>> _chunkWaiters = [];
 
@@ -364,32 +364,39 @@ class AirLinkClient {
       );
       return;
     }
-    // One persistent TLS connection streams the whole file. The old
-    // per-chunk requests paid a request/response round trip, a file
-    // open and a receiver write-close for every 2 MiB, which capped a
-    // phone hotspot near 1 MB/s. A dropped stream resumes from the
-    // receiver's contiguous byte count; receivers too old for the
-    // stream endpoint fall back to chunks.
+    // Parallel persistent TLS segment streams. One TCP flow over a
+    // lossy, power-saving hotspot is window-limited far below the
+    // radio (the single-stream build measured slower than the old
+    // 4-chunk path on real phones), so the missing ranges split
+    // into up to four segment streams under one global budget
+    // across files. A dropped segment resumes from the receiver's
+    // landed-chunk set; receivers too old for segmented streams
+    // fall back to chunks below.
     var streamed = false;
     for (var attempt = 0; attempt < 8 && !streamed; attempt++) {
       if (paused) throw TransferCancelled();
-      final offset = (state['contiguousBytes'] as num?)?.toInt() ?? 0;
-      if (offset >= offer.size) {
+      final completed = (state['completed'] as List).cast<int>().toSet();
+      final contiguous = (state['contiguousBytes'] as num?)?.toInt() ?? 0;
+      final ranges = _missingRanges(offer, completed, contiguous);
+      if (ranges.isEmpty) {
         streamed = true;
         break;
       }
+      final segments = _splitSegments(ranges, offer.chunkSizeBytes);
+      final baseDone =
+          offer.size - ranges.fold<int>(0, (sum, r) => sum + (r.$2 - r.$1));
       final watch = Stopwatch()..start();
-      var sent = offset;
-      var lastReport = 0;
+      var sentTotal = 0;
+      var activeSegments = 0;
       void report() {
         final elapsed = watch.elapsedMicroseconds / 1000000;
         onProgress?.call(
           TransferProgress(
             offer.name,
-            sent,
+            baseDone + sentTotal,
             offer.size,
-            elapsed <= 0 ? 0 : (sent - offset) / elapsed,
-            1,
+            elapsed <= 0 ? 0 : sentTotal / elapsed,
+            activeSegments,
           ),
         );
       }
@@ -398,60 +405,107 @@ class AirLinkClient {
         const Duration(milliseconds: 500),
         (_) => report(),
       );
+      Object? failure;
       try {
         report();
-        await _withReceivePause(() async {
-          final r = await _request(
-            'PUT',
-            '/v1/uploads/${offer.id}/stream?offset=$offset',
-          );
-          r.contentLength = offer.size - offset;
-          r.bufferOutput = true;
-          await r.addStream(
-            file
-                .openRead(offset)
-                .map((data) {
-                  sent += data.length;
-                  if (sent - lastReport >= 4 * 1024 * 1024) {
-                    lastReport = sent;
-                    report();
+        await Future.wait([
+          for (final segment in segments)
+            () async {
+              var segmentSent = 0;
+              try {
+                await _withChunkBudget(() async {
+                  activeSegments++;
+                  try {
+                    await _withReceivePause(() async {
+                      final r = await _request(
+                        'PUT',
+                        '/v1/uploads/${offer.id}/stream'
+                            '?offset=${segment.$1}&length=${segment.$2 - segment.$1}',
+                      );
+                      r.contentLength = segment.$2 - segment.$1;
+                      // No double buffering: bytes go straight to the
+                      // socket and flush() is the backpressure signal.
+                      r.bufferOutput = false;
+                      final raf = await file.open();
+                      try {
+                        await raf.setPosition(segment.$1);
+                        var remaining = segment.$2 - segment.$1;
+                        var sinceFlush = 0;
+                        while (remaining > 0) {
+                          if (paused) throw TransferCancelled();
+                          final want = remaining > 256 * 1024
+                              ? 256 * 1024
+                              : remaining;
+                          final data = await raf.read(want);
+                          if (data.isEmpty) {
+                            throw const FileSystemException(
+                              'Source file shrank during transfer',
+                            );
+                          }
+                          r.add(data);
+                          segmentSent += data.length;
+                          sentTotal += data.length;
+                          remaining -= data.length;
+                          sinceFlush += data.length;
+                          if (sinceFlush >= 1024 * 1024) {
+                            sinceFlush = 0;
+                            await r.flush().timeout(
+                              const Duration(seconds: 60),
+                            );
+                            report();
+                          }
+                        }
+                      } finally {
+                        await raf.close();
+                      }
+                      await _jsonResponse(
+                        await r.close().timeout(const Duration(minutes: 5)),
+                      );
+                    });
+                  } finally {
+                    activeSegments--;
                   }
-                  return data;
-                })
-                .timeout(const Duration(seconds: 45)),
-          );
-          await _jsonResponse(
-            await r.close().timeout(const Duration(minutes: 5)),
-          );
-        });
-        streamed = true;
-      } on AirLinkHttpException catch (e) {
-        // Older receiver: no stream endpoint. Chunk path below.
-        if (e.statusCode == 400 || e.statusCode == 404) break;
-        if (attempt >= 7 || !isRetryableTransferError(e)) rethrow;
-      } catch (e) {
-        if (attempt >= 7 || paused || !isRetryableTransferError(e)) rethrow;
+                });
+              } catch (e) {
+                // Roll this segment's unsent tail out of the total;
+                // the retry recomputes ranges from receiver state.
+                sentTotal -= segmentSent;
+                failure ??= e;
+              }
+            }(),
+        ]);
       } finally {
         timer.cancel();
       }
-      if (!streamed) {
-        await Future<void>.delayed(
-          Duration(milliseconds: 500 * (1 << attempt.clamp(0, 4))),
-        );
-        state =
-            await _withReceivePause(
-                  () => json('POST', '/v1/uploads', offer.toJson()),
-                )
-                as Map;
-        if (state['complete'] == true) return;
+      if (failure == null) {
+        streamed = true;
+        break;
       }
+      final e = failure!;
+      if (e is AirLinkHttpException &&
+          (e.statusCode == 400 || e.statusCode == 404)) {
+        // Older receiver: no segmented streams. Chunk path below.
+        break;
+      }
+      if (attempt >= 7 || paused || !isRetryableTransferError(e)) {
+        throw e;
+      }
+      await Future<void>.delayed(
+        Duration(milliseconds: 500 * (1 << attempt.clamp(0, 4))),
+      );
+      state =
+          await _withReceivePause(
+                () => json('POST', '/v1/uploads', offer.toJson()),
+              )
+              as Map;
+      if (state['complete'] == true) return;
     }
     if (!streamed) {
       await _run(offer, (state['completed'] as List).cast<int>(), (i) async {
         await _withReceivePause(() async {
           final r = await _request('PUT', '/v1/uploads/${offer.id}/$i');
           r.contentLength = offer.lengthOf(i);
-          r.bufferOutput = true;
+          r.bufferOutput = false;
           await r.addStream(
             file
                 .openRead(
@@ -485,6 +539,59 @@ class AirLinkClient {
         const Duration(minutes: 15),
       ),
     );
+  }
+
+  /// Byte ranges still missing on the receiver, from its landed
+  /// chunk set plus the contiguous prefix (which may end mid-chunk
+  /// after a dropped legacy stream).
+  static List<(int, int)> _missingRanges(
+    FileOffer offer,
+    Set<int> completed,
+    int contiguous,
+  ) {
+    final ranges = <(int, int)>[];
+    var start = contiguous;
+    for (var i = 0; i < offer.chunks; i++) {
+      final chunkStart = i * offer.chunkSizeBytes;
+      final chunkEnd = chunkStart + offer.lengthOf(i);
+      if (completed.contains(i) || chunkEnd <= contiguous) {
+        if (start < chunkStart) ranges.add((start, chunkStart));
+        start = chunkEnd > start ? chunkEnd : start;
+      }
+    }
+    if (start < offer.size) ranges.add((start, offer.size));
+    return ranges;
+  }
+
+  /// Splits missing ranges into at most four segment streams,
+  /// aligned to chunk boundaries so landed chunks stay exact.
+  /// Small files stay one stream: parallelism there only adds
+  /// connection setup.
+  static List<(int, int)> _splitSegments(
+    List<(int, int)> ranges,
+    int chunkSizeBytes,
+  ) {
+    final total = ranges.fold<int>(0, (sum, r) => sum + (r.$2 - r.$1));
+    var wanted = total ~/ (16 * 1024 * 1024);
+    if (wanted > 4) wanted = 4;
+    if (wanted < 1) wanted = 1;
+    if (wanted == 1) return ranges;
+    final target = (total / wanted).ceil();
+    final segments = <(int, int)>[];
+    for (final range in ranges) {
+      var start = range.$1;
+      while (range.$2 - start > target && segments.length < wanted - 1) {
+        var cut = start + target;
+        // Align the cut up to a chunk boundary inside the range.
+        final aligned =
+            ((cut + chunkSizeBytes - 1) ~/ chunkSizeBytes) * chunkSizeBytes;
+        if (aligned > start && aligned < range.$2) cut = aligned;
+        segments.add((start, cut));
+        start = cut;
+      }
+      segments.add((start, range.$2));
+    }
+    return segments;
   }
 
   Future<File> download(

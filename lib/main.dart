@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'receiver_qr.dart';
 import 'controller.dart';
+import 'hotspot.dart';
 import 'airlink_picker.dart';
 import 'app_services.dart';
 import 'ads.dart';
@@ -720,6 +721,14 @@ class _AirLinkHomeState extends State<AirLinkHome> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           badge(icon, label),
+          const SizedBox(height: 8),
+          Text(
+            hotspotPermissionLabel(
+              c.hotspotPermissionGranted,
+              arabic: c.arabic,
+            ),
+            style: const TextStyle(color: muted, height: 1.5),
+          ),
           if (state != HotspotState.ready) ...[
             const SizedBox(height: 14),
             FilledButton.icon(
